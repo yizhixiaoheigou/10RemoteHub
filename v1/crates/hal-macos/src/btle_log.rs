@@ -424,6 +424,40 @@ mod tests {
     }
 
     #[test]
+    fn voice_session_and_ble_mouse_reports_do_not_produce_remote_keys() {
+        let mut s = BtleLogKeyState::new();
+        s.set_target(Some(target()));
+        // App's own CoreBluetooth session (e.g. ATV Voice) must not arm attribution.
+        s.on_line(
+            &line(&format!(
+                "Dispatching GATT notification for device \"{DEV}\" to session \"org.remotehub.desktop-central-1-2\""
+            )),
+            0,
+        );
+        s.on_line(
+            &line("Updated input report for ID #2: {length = 7, bytes = 0x0000ff0f000000}"),
+            2,
+        );
+        assert!(s.tick(200).is_empty());
+
+        // Interleaved BLE mouse + remote BTLEServer dispatches keep FIFO order.
+        s.on_line(
+            &line("Dispatching GATT notification for device \"99999999-2222-3333-4444-55555555BBBB\" to session \"com.apple.BTLEServer-central-1-2\""),
+            300,
+        );
+        s.on_line(&dispatch(), 301);
+        s.on_line(
+            &line("Updated input report for ID #2: {length = 7, bytes = 0x0000ff0f000000}"),
+            302,
+        );
+        s.on_line(
+            &line("Updated input report for ID #2: {length = 2, bytes = 0x4300}"),
+            303,
+        );
+        assert_eq!(keys(&s.tick(500)), vec![("btle:2:4300".to_string(), true)]);
+    }
+
+    #[test]
     fn profile_listing_detection() {
         assert!(profile_listing_enables_bluetooth_logging(
             "<string>org.remotehub.bluetooth-logging</string>"

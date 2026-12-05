@@ -10,7 +10,7 @@
 //!   (seen on the native path at the same moment), so a remote whose keys partly work never fires
 //!   twice. Triggers are learned on the photo like any other key, so no per-model key table exists.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A recovered press waits this long for the same key on the native path before it fires.
 pub const RECOVERY_SETTLE_MS: u64 = 120;
@@ -18,6 +18,8 @@ pub const RECOVERY_SETTLE_MS: u64 = 120;
 pub const NATIVE_COVER_WINDOW_MS: u64 = 120;
 /// A macOS log report belongs to the device named by a dispatch line at most this much earlier.
 pub const BTLE_LOG_ATTRIBUTION_MS: u64 = 100;
+/// Upper bound on queued `BTLEServer` dispatches waiting for their `Updated input report` line.
+const MAX_PENDING_DISPATCHES: usize = 32;
 
 /// One `com.apple.bluetooth` log message relevant to input reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +42,15 @@ pub fn parse_btle_log_ndjson(line: &str) -> Option<BtleLogEvent> {
 pub fn parse_btle_log_message(msg: &str) -> Option<BtleLogEvent> {
     if msg.starts_with("Dispatching GATT") {
         let rest = msg.split_once(" for device \"")?.1;
-        let device = rest.split_once('"')?.0;
+        let (device, after_device) = rest.split_once('"')?;
+        // Only `com.apple.BTLEServer` owns HOGP and logs `Updated input report`. Notifications
+        // dispatched to other CoreBluetooth centrals (e.g. our own ATV Voice session) never
+        // produce an input report and would otherwise arm attribution for an unrelated BLE HID
+        // device's next report.
+        let session = after_device.split_once(" to session \"")?.1.split_once('"')?.0;
+        if !session.starts_with("com.apple.BTLEServer") {
+            return None;
+        }
         return (!device.is_empty()).then(|| BtleLogEvent::Dispatch {
             device: device.to_ascii_uppercase(),
         });
@@ -85,13 +95,14 @@ pub enum AttributedLog {
     Redacted,
 }
 
-/// Ties report lines to one remote: a report counts only right after a dispatch line naming the
-/// remote's CoreBluetooth identifier. A release (all-zero report) that comes without its own
-/// dispatch line is accepted only while this remote holds a key and no other device spoke since.
+/// Ties report lines to one remote: each report consumes the oldest fresh `BTLEServer` dispatch
+/// in FIFO order, so concurrent BLE HID devices (such as a Bluetooth mouse) do not steal the
+/// remote's attribution. A release (all-zero report) that comes without its own dispatch line is
+/// accepted only while this remote holds a key and no other device spoke since.
 #[derive(Debug, Default)]
 pub struct BtleLogAttributor {
     target: Option<String>,
-    last_dispatch: Option<(String, u64)>,
+    pending_dispatches: VecDeque<(String, u64)>,
     holding: bool,
     other_since_press: bool,
 }
@@ -118,7 +129,11 @@ impl BtleLogAttributor {
                 if device != target {
                     self.other_since_press = true;
                 }
-                self.last_dispatch = Some((device, now_ms));
+                self.prune_stale_dispatches(now_ms);
+                if self.pending_dispatches.len() >= MAX_PENDING_DISPATCHES {
+                    self.pending_dispatches.pop_front();
+                }
+                self.pending_dispatches.push_back((device, now_ms));
                 None
             }
             BtleLogEvent::Redacted => {
@@ -143,9 +158,19 @@ impl BtleLogAttributor {
         }
     }
 
+    fn prune_stale_dispatches(&mut self, now_ms: u64) {
+        while let Some((_, at)) = self.pending_dispatches.front() {
+            if now_ms.saturating_sub(*at) > BTLE_LOG_ATTRIBUTION_MS {
+                self.pending_dispatches.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
     fn take_fresh_dispatch(&mut self, now_ms: u64) -> Option<String> {
-        let (dev, at) = self.last_dispatch.take()?;
-        (now_ms.saturating_sub(at) <= BTLE_LOG_ATTRIBUTION_MS).then_some(dev)
+        self.prune_stale_dispatches(now_ms);
+        self.pending_dispatches.pop_front().map(|(dev, _)| dev)
     }
 }
 
@@ -592,6 +617,54 @@ mod tests {
         // Without a target nothing is attributed.
         let mut none = BtleLogAttributor::default();
         assert_eq!(none.on_event(report(&[0x42, 0]), 0), None);
+    }
+
+    #[test]
+    fn non_btleserver_dispatch_sessions_are_ignored() {
+        assert_eq!(
+            parse_btle_log_message(
+                "Dispatching GATT notification for device \"11111111-2222-3333-4444-55555555aaaa\" to session \"org.remotehub.desktop-central-12-3\""
+            ),
+            None
+        );
+        assert_eq!(
+            parse_btle_log_message(
+                "Dispatching GATT notification for device \"11111111-2222-3333-4444-55555555aaaa\""
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn interleaved_ble_hid_dispatches_preserve_fifo_attribution() {
+        let mut a = BtleLogAttributor::default();
+        a.set_target(Some("REMOTE"));
+        // Another BLE HID device (e.g. a Bluetooth mouse) dispatches right before the remote.
+        assert_eq!(a.on_event(dispatch("MOUSE"), 0), None);
+        assert_eq!(a.on_event(dispatch("REMOTE"), 1), None);
+        // The mouse's 7-byte report consumes MOUSE, not REMOTE.
+        assert_eq!(
+            a.on_event(report(&[0x00, 0x00, 0xff, 0x0f, 0x00, 0x00, 0x00]), 2),
+            None
+        );
+        // The remote's actual key report still consumes REMOTE.
+        assert_eq!(
+            a.on_event(report(&[0x43, 0x00]), 3),
+            Some(AttributedLog::Report {
+                report_id: 2,
+                data: vec![0x43, 0x00],
+            })
+        );
+        // Stale dispatches ahead of a fresh one are pruned rather than stealing attribution.
+        a.on_event(dispatch("MOUSE"), 100);
+        a.on_event(dispatch("REMOTE"), 250);
+        assert_eq!(
+            a.on_event(report(&[0x42, 0x00]), 255),
+            Some(AttributedLog::Report {
+                report_id: 2,
+                data: vec![0x42, 0x00],
+            })
+        );
     }
 
     #[test]
