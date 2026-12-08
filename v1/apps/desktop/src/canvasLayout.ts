@@ -7,8 +7,9 @@
 import type { ButtonData } from "./types";
 
 export const LABEL_H = 24;
+export const LABEL_ROW_H = 18;
 export const LABEL_GAP = 4;
-export const LABEL_MAX_W = 196;
+export const LABEL_MAX_W = 228;
 export const ELBOW = 18;
 export const COLUMN = 44;
 export const ROW_TOL = 0.02;
@@ -169,12 +170,21 @@ function buildSideRows(buttons: ButtonData[], side: 0 | 1, imageRect: Rect): Row
   return result;
 }
 
-function estimateLabelWidth(text: string): number {
-  let px = 24;
+export function estimateTextWidth(text: string): number {
+  let px = 0;
   for (const ch of text) {
     px += ch.charCodeAt(0) > 0x7f ? 12.2 : 7.2;
   }
   return Math.ceil(px);
+}
+
+function estimateLabelWidth(text: string): number {
+  return 24 + estimateTextWidth(text);
+}
+
+export interface CalloutSizeHint {
+  width?: number;
+  height: number;
 }
 
 export function computeCanvasLayout(
@@ -182,52 +192,69 @@ export function computeCanvasLayout(
   canvasHeight: number,
   imageAspectRatio: number,
   buttons: ButtonData[],
-  labelForButton: (btn: ButtonData) => string
+  labelForButton: (btn: ButtonData) => string,
+  sizeForButton?: (btn: ButtonData) => CalloutSizeHint
 ): CanvasLayoutResult {
   const imageRect = computeImageRect(canvasWidth, canvasHeight, imageAspectRatio);
   const sides = splitSides(buttons);
   const top = 10;
   const bottom = Math.max(top + LABEL_H, canvasHeight - 10);
+  const availH = Math.max(LABEL_H, bottom - top);
   const items: CalloutLayoutItem[] = [];
-  let tallest = 0;
+  let maxSideHeight = 0;
 
   for (const side of [0, 1] as const) {
     const sideButtons = sides[side];
     if (sideButtons.length === 0) continue;
 
     const rows = buildSideRows(sideButtons, side, imageRect);
-    tallest = Math.max(tallest, rows.length);
+    const sizeHints = rows.map((r) => sizeForButton?.(r.button));
+    const rawHeights = sizeHints.map((h) => Math.max(LABEL_H, h?.height ?? LABEL_H));
+    const sumH = rawHeights.reduce((acc, h) => acc + h, 0);
+    const naturalTotal = sumH + LABEL_GAP * Math.max(0, rows.length - 1);
+    maxSideHeight = Math.max(maxSideHeight, naturalTotal);
 
-    let step = LABEL_H + LABEL_GAP;
-    if (step * rows.length > bottom - top) {
-      step = (bottom - top) / rows.length;
+    // Keep heights faithful when there is room; only compress proportionally on ultra-dense layouts.
+    let heights = rawHeights;
+    let gap = LABEL_GAP;
+    if (naturalTotal > availH && rows.length > 0) {
+      if (sumH <= availH && rows.length > 1) {
+        gap = (availH - sumH) / (rows.length - 1);
+      } else {
+        gap = rows.length > 1 ? 2 : 0;
+        const scale = Math.max(0.5, (availH - gap * Math.max(0, rows.length - 1)) / Math.max(1, sumH));
+        heights = rawHeights.map((h) => Math.max(16, h * scale));
+      }
     }
 
-    const ys = rows.map((r) => r.exitY - LABEL_H / 2);
+    const ys = rows.map((r, i) => r.exitY - heights[i] / 2);
     for (let i = 0; i < ys.length; i++) {
-      ys[i] = Math.max(ys[i], i === 0 ? top : ys[i - 1] + step);
+      ys[i] = Math.max(ys[i], i === 0 ? top : ys[i - 1] + heights[i - 1] + gap);
     }
-    const overflow = ys[ys.length - 1] + LABEL_H - bottom;
+    const lastIdx = ys.length - 1;
+    const overflow = ys[lastIdx] + heights[lastIdx] - bottom;
     if (overflow > 0) {
-      ys[ys.length - 1] -= overflow;
-      for (let i = ys.length - 2; i >= 0; i--) {
-        ys[i] = Math.min(ys[i], ys[i + 1] - step);
+      ys[lastIdx] -= overflow;
+      for (let i = lastIdx - 1; i >= 0; i--) {
+        ys[i] = Math.min(ys[i], ys[i + 1] - heights[i] - gap);
       }
     }
 
     const margin = side === 0 ? imageRect.x : canvasWidth - (imageRect.x + imageRect.width);
-    const gap = Math.max(COLUMN, margin - LABEL_MAX_W - 10);
+    const gapX = Math.max(COLUMN, margin - LABEL_MAX_W - 10);
     const elbowX = side === 0 ? imageRect.x - ELBOW : imageRect.x + imageRect.width + ELBOW;
-    const columnX = side === 0 ? imageRect.x - gap : imageRect.x + imageRect.width + gap;
+    const columnX = side === 0 ? imageRect.x - gapX : imageRect.x + imageRect.width + gapX;
     const room = side === 0 ? columnX - 8 : canvasWidth - 8 - columnX;
 
     rows.forEach((row, i) => {
       const y = ys[i];
+      const h = heights[i];
       const text = labelForButton(row.button);
-      const width = Math.max(44, Math.min(estimateLabelWidth(text), LABEL_MAX_W, Math.max(44, room)));
+      const rawW = sizeHints[i]?.width ?? estimateLabelWidth(text);
+      const width = Math.max(44, Math.min(rawW, LABEL_MAX_W, Math.max(44, room)));
       const labelX = side === 0 ? columnX - width : columnX;
       const elbow: Point = { x: elbowX, y: row.exitY };
-      const target: Point = { x: columnX, y: y + LABEL_H / 2 };
+      const target: Point = { x: columnX, y: y + h / 2 };
       const points: Point[] = row.gutterCorner
         ? [row.anchor, row.gutterCorner, elbow, target]
         : [row.anchor, elbow, target];
@@ -240,7 +267,7 @@ export function computeCanvasLayout(
         elbow,
         target,
         points,
-        labelRect: { x: labelX, y, width, height: LABEL_H },
+        labelRect: { x: labelX, y, width, height: h },
       });
     });
   }
@@ -248,6 +275,6 @@ export function computeCanvasLayout(
   return {
     imageRect,
     items,
-    minHeight: Math.max(460, tallest * (LABEL_H + 2) + 20),
+    minHeight: Math.max(460, Math.ceil(maxSideHeight) + 20),
   };
 }

@@ -1076,43 +1076,105 @@ code {
   cursor: not-allowed;
 }
 
-/* Restrained Callout Pills: quiet white surface + dark key + accent action text */
+/* Restrained Callout Pills & Multi-gesture Cards: explicit 单击 / 双击 / 长按 rows */
 .rh-callout-btn {
   position: absolute;
-  height: 24px;
-  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 8px;
   border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--panel);
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
-  line-height: 22px;
+  line-height: 16px;
+  text-align: left;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   cursor: pointer;
   transition: background-color 110ms var(--ease-out), border-color 110ms var(--ease-out),
     color 110ms var(--ease-out), transform 100ms var(--ease-out);
 }
 
+.rh-callout-btn.is-multi {
+  align-items: flex-start;
+  padding: 4px 8px;
+}
+
 .rh-callout-btn.side-left {
-  text-align: right;
+  justify-content: flex-start;
 }
 
 .rh-callout-btn.side-right {
-  text-align: left;
+  justify-content: flex-start;
 }
 
 .rh-callout-key {
+  flex: 0 0 auto;
   color: var(--muted);
   font-weight: 500;
+  line-height: 18px;
+}
+
+.rh-callout-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.rh-callout-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 16px;
+}
+
+.rh-callout-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
+.rh-callout-badge.is-single {
+  background: rgba(10, 132, 255, 0.09);
+  color: #0a66c2;
+}
+
+.rh-callout-badge.is-double {
+  background: rgba(99, 102, 241, 0.11);
+  color: #4f46e5;
+}
+
+.rh-callout-badge.is-long {
+  background: rgba(217, 119, 6, 0.11);
+  color: #b45309;
 }
 
 .rh-callout-action {
-  margin-left: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--accent-deep);
   font-weight: 500;
+}
+
+.rh-callout-note {
+  color: var(--faint);
+  font-size: 11px;
 }
 
 .rh-callout-btn.state-assigned {
@@ -1148,7 +1210,13 @@ code {
 }
 
 .rh-callout-btn.is-selected .rh-callout-key,
-.rh-callout-btn.is-selected .rh-callout-action {
+.rh-callout-btn.is-selected .rh-callout-action,
+.rh-callout-btn.is-selected .rh-callout-note {
+  color: #ffffff;
+}
+
+.rh-callout-btn.is-selected .rh-callout-badge {
+  background: rgba(255, 255, 255, 0.22);
   color: #ffffff;
 }
 
@@ -1160,7 +1228,13 @@ code {
 }
 
 .rh-callout-btn.is-pressed .rh-callout-key,
-.rh-callout-btn.is-pressed .rh-callout-action {
+.rh-callout-btn.is-pressed .rh-callout-action,
+.rh-callout-btn.is-pressed .rh-callout-note {
+  color: #ffffff;
+}
+
+.rh-callout-btn.is-pressed .rh-callout-badge {
+  background: rgba(255, 255, 255, 0.22);
   color: #ffffff;
 }
 

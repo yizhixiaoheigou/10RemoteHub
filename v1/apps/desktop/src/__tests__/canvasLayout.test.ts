@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { computeCanvasLayout, LABEL_H, splitSides } from "../canvasLayout";
-import { calloutMeta, keyLabel } from "../presentation";
+import { computeCanvasLayout, LABEL_H, LABEL_ROW_H, splitSides } from "../canvasLayout";
+import { setLanguagePref } from "../i18n";
+import { calloutDetails, calloutMeta, keyLabel } from "../presentation";
 import type { AppLayerData, ButtonData } from "../types";
 
 function makeButton(id: string, name: string, rect: [number, number, number, number]): ButtonData {
@@ -98,5 +99,52 @@ describe("OS-native presentation and AppLayer callout states", () => {
       state: "assigned",
       overridden: true,
     });
+  });
+
+  it("produces explicit 单击 / 双击 / 长按 rows and stacks multi-row cards without overlap", () => {
+    const commonMap = new Map([["volume_up", "音量 +"]]);
+    const vol = makeButton("btn-vol", "按键 14", [0.8, 0.2, 0.12, 0.06]);
+    vol.action = { kind: "common", target: "volume_up" };
+    vol.double_action = { kind: "shortcut", keys: ["alt", "cmd", "right"] };
+    vol.long_action = { kind: "shortcut", keys: ["alt", "cmd", "space"] };
+
+    const details = calloutDetails(vol, null, commonMap, "darwin");
+    expect(details.keyLabel).toBe("按键 14");
+    expect(details.rows).toEqual([
+      { gesture: "single", badge: "单击", text: "音量 +" },
+      { gesture: "double", badge: "双击", text: "⌥⌘→" },
+      { gesture: "long", badge: "长按", text: "⌥⌘Space" },
+    ]);
+
+    const other = makeButton("btn-vol-down", "按键 15", [0.8, 0.26, 0.12, 0.06]);
+    other.action = { kind: "common", target: "volume_up" };
+    other.long_action = { kind: "repeat_single" };
+
+    setLanguagePref("en");
+    try {
+      const enDetails = calloutDetails(vol, null, commonMap, "darwin");
+      expect(enDetails.rows).toEqual([
+        { gesture: "single", badge: "Tap", text: "Volume +" },
+        { gesture: "double", badge: "2×", text: "⌥⌘→" },
+        { gesture: "long", badge: "Hold", text: "⌥⌘Space" },
+      ]);
+      const enRepeat = calloutDetails(other, null, commonMap, "darwin");
+      expect(enRepeat.rows[1]).toEqual({ gesture: "long", badge: "Hold", text: "Repeat" });
+    } finally {
+      setLanguagePref("zh-CN");
+    }
+
+    const layout = computeCanvasLayout(
+      800,
+      640,
+      0.38,
+      [vol, other],
+      (b) => b.name,
+      (b) => ({ height: b.id === vol.id ? 3 * LABEL_ROW_H + 8 : 2 * LABEL_ROW_H + 8 })
+    );
+    const a = layout.items.find((i) => i.id === vol.id)!;
+    const b = layout.items.find((i) => i.id === other.id)!;
+    expect(a.labelRect.height).toBe(3 * LABEL_ROW_H + 8);
+    expect(b.labelRect.y).toBeGreaterThanOrEqual(a.labelRect.y + a.labelRect.height);
   });
 });

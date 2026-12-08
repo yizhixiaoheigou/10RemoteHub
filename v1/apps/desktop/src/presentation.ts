@@ -1042,3 +1042,86 @@ export function calloutMeta(
   }
   return { text: `${btn.name}  ${parts.join(" / ")}`, state: "assigned", overridden: false };
 }
+
+export interface CalloutGestureRow {
+  gesture: "single" | "double" | "long";
+  badge: string;
+  text: string;
+}
+
+export interface CalloutDetails {
+  keyLabel: string;
+  rows: CalloutGestureRow[];
+  /** Shown when `rows` is empty (e.g. blocked or overridden to none). */
+  emptyNote?: string;
+  state: "empty" | "assigned" | "blocked";
+  overridden: boolean;
+  /** Plain summary used for native tooltips. */
+  tooltipText: string;
+}
+
+/**
+ * Structured callout metadata for RemoteCanvas: separates the button name from
+ * explicit single / double / long rows so multi-gesture buttons stay readable without truncation.
+ */
+export function calloutDetails(
+  btn: ButtonData,
+  layer: AppLayerData | null,
+  commonMap: ReadonlyMap<string, string>,
+  platform: string
+): CalloutDetails {
+  const legacy = calloutMeta(btn, layer, commonMap, platform);
+  if (!isButtonConfigurable(btn)) {
+    return {
+      keyLabel: btn.name,
+      rows: [],
+      emptyNote: tr("不能设置", "Reserved"),
+      state: "blocked",
+      overridden: false,
+      tooltipText: legacy.text,
+    };
+  }
+  const overridden = Boolean(
+    layer && layer.overrides[btn.id] && Object.keys(layer.overrides[btn.id]).length > 0
+  );
+  const eff = layer ? effectiveButton(btn, layer) : btn;
+  const keyLabel = overridden ? `★ ${btn.name}` : btn.name;
+  const rows: CalloutGestureRow[] = [];
+
+  if (eff.action.kind !== "none") {
+    rows.push({
+      gesture: "single",
+      badge: tr("单击", "Tap"),
+      text: actionText(eff.action, commonMap, platform),
+    });
+  }
+  if (eff.double_action.kind !== "none") {
+    rows.push({
+      gesture: "double",
+      badge: tr("双击", "2×"),
+      text: actionText(eff.double_action, commonMap, platform),
+    });
+  }
+  if (eff.long_action.kind === "repeat_single") {
+    rows.push({
+      gesture: "long",
+      badge: tr("长按", "Hold"),
+      text: tr("连发", "Repeat"),
+    });
+  } else if (eff.long_action.kind !== "none") {
+    rows.push({
+      gesture: "long",
+      badge: tr("长按", "Hold"),
+      text: actionText(eff.long_action, commonMap, platform),
+    });
+  }
+
+  return {
+    keyLabel,
+    rows,
+    emptyNote: overridden && rows.length === 0 ? tr("无操作", "No Action") : undefined,
+    state: legacy.state,
+    overridden,
+    tooltipText: legacy.text,
+  };
+}

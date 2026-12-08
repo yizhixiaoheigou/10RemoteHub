@@ -6,9 +6,14 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import builtInRemoteIllustration from "../assets/remote-tv.png";
-import { computeCanvasLayout } from "../canvasLayout";
+import { computeCanvasLayout, estimateTextWidth, LABEL_H, LABEL_ROW_H } from "../canvasLayout";
 import { useI18n } from "../i18n";
-import { buttonHasAnyAction, calloutMeta, isButtonConfigurable } from "../presentation";
+import {
+  buttonHasAnyAction,
+  calloutDetails,
+  isButtonConfigurable,
+  type CalloutDetails,
+} from "../presentation";
 import type { AppLayerData, ButtonData, ProfileData } from "../types";
 
 interface RemoteCanvasProps {
@@ -38,12 +43,20 @@ export function resolveProfilePhotoSrc(profile: ProfileData): string | null {
   return null;
 }
 
-function splitCalloutLabel(text: string): { keyPart: string; actionPart: string } {
-  const idx = text.indexOf("  ");
-  if (idx > 0) {
-    return { keyPart: text.slice(0, idx), actionPart: text.slice(idx + 2) };
+function measureCalloutCard(details: CalloutDetails): { width: number; height: number } {
+  const keyW = estimateTextWidth(details.keyLabel);
+  if (details.rows.length === 0) {
+    const noteW = details.emptyNote ? 10 + estimateTextWidth(details.emptyNote) : 0;
+    return { width: 20 + keyW + noteW, height: LABEL_H };
   }
-  return { keyPart: text, actionPart: "" };
+  const maxRowW = Math.max(
+    ...details.rows.map((r) => {
+      const badgeW = Math.max(24, Math.ceil(estimateTextWidth(r.badge) * 0.85) + 10);
+      return badgeW + 5 + estimateTextWidth(r.text);
+    })
+  );
+  const height = details.rows.length === 1 ? LABEL_H : details.rows.length * LABEL_ROW_H + 8;
+  return { width: 24 + keyW + maxRowW, height };
 }
 
 export function RemoteCanvas({
@@ -85,12 +98,9 @@ export function RemoteCanvas({
   }, []);
 
   const metaById = useMemo(() => {
-    const map = new Map<
-      string,
-      { text: string; state: "empty" | "assigned" | "blocked"; overridden: boolean; button: ButtonData }
-    >();
+    const map = new Map<string, CalloutDetails & { button: ButtonData }>();
     for (const btn of profile.buttons) {
-      map.set(btn.id, { ...calloutMeta(btn, layer, commonMap, platform), button: btn });
+      map.set(btn.id, { ...calloutDetails(btn, layer, commonMap, platform), button: btn });
     }
     return map;
   }, [profile.buttons, layer, commonMap, platform, locale]);
@@ -102,7 +112,11 @@ export function RemoteCanvas({
         size.height,
         aspect,
         profile.buttons,
-        (btn) => metaById.get(btn.id)?.text ?? btn.name
+        (btn) => metaById.get(btn.id)?.tooltipText ?? btn.name,
+        (btn) => {
+          const meta = metaById.get(btn.id);
+          return meta ? measureCalloutCard(meta) : { height: LABEL_H };
+        }
       ),
     [size.width, size.height, aspect, profile.buttons, metaById]
   );
@@ -449,7 +463,7 @@ export function RemoteCanvas({
         )}
       </svg>
 
-      {/* 3. Clickable Callout Pills (Restrained two-tone typography: dark key + accent action) */}
+      {/* 3. Clickable Callout Pills / Multi-gesture Cards */}
       {layout.items.map((item) => {
         const meta = metaById.get(item.id);
         if (!meta) return null;
@@ -457,7 +471,7 @@ export function RemoteCanvas({
         const selected = item.id === selectedId;
         const hovered = item.id === hoveredId;
         const pressed = pressedIds.has(item.id);
-        const { keyPart, actionPart } = splitCalloutLabel(meta.text);
+        const multiRow = meta.rows.length > 1;
 
         const tipSuffix = !configurable
           ? tr("此键不能设置", "This key cannot be configured")
@@ -472,12 +486,13 @@ export function RemoteCanvas({
             key={`pill-${item.id}`}
             type="button"
             disabled={!configurable}
-            title={`${meta.text}\n${tipSuffix}`}
+            title={`${meta.tooltipText}\n${tipSuffix}`}
             aria-pressed={selected}
             className={[
               "rh-callout-btn",
               item.side === 0 ? "side-left" : "side-right",
               `state-${meta.state}`,
+              multiRow ? "is-multi" : "",
               meta.overridden ? "is-override" : "",
               selected ? "is-selected" : "",
               hovered ? "is-hovered" : "",
@@ -489,14 +504,26 @@ export function RemoteCanvas({
               left: Math.round(item.labelRect.x),
               top: Math.round(item.labelRect.y),
               width: Math.round(item.labelRect.width),
+              height: Math.round(item.labelRect.height),
             }}
             onMouseEnter={() => setHoveredId(item.id)}
             onMouseLeave={() => setHoveredId((cur) => (cur === item.id ? "" : cur))}
             onClick={() => onSelect(item.id)}
             onDoubleClick={() => onActivate(item.id)}
           >
-            <span className="rh-callout-key">{keyPart}</span>
-            {actionPart && <span className="rh-callout-action">{actionPart}</span>}
+            <span className="rh-callout-key">{meta.keyLabel}</span>
+            {meta.rows.length > 0 ? (
+              <span className="rh-callout-rows">
+                {meta.rows.map((r) => (
+                  <span key={r.gesture} className="rh-callout-row">
+                    <span className={`rh-callout-badge is-${r.gesture}`}>{r.badge}</span>
+                    <span className="rh-callout-action">{r.text}</span>
+                  </span>
+                ))}
+              </span>
+            ) : (
+              meta.emptyNote && <span className="rh-callout-note">{meta.emptyNote}</span>
+            )}
           </button>
         );
       })}
