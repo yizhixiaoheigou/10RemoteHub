@@ -83,7 +83,7 @@ typedef struct {
     uint16_t size;
     struct libusb_transfer *transfer;
     unsigned char buffer[64];
-    int active, completed, stalls;
+    int active, completed, stalls, io_errors;
     double retry_after;
 } Reader;
 
@@ -347,7 +347,23 @@ int main(int argc, char **argv) {
                 r->retry_after = now + 0.1;
                 trace("read_retry", phase, status);
                 rc = submit_reader(r);
-                if (!rc) { rc = 0; continue; }
+                if (!rc) { r->io_errors = 0; rc = 0; continue; }
+                if (r->io_errors < 5 && rc != LIBUSB_ERROR_NO_DEVICE && rc != LIBUSB_ERROR_OTHER) {
+                    ++r->io_errors;
+                    if (rc == LIBUSB_ERROR_PIPE || rc == LIBUSB_ERROR_IO) {
+                        trace("read_retry_clear_halt", phase, r->endpoint);
+                        (void)libusb_clear_halt(handle, r->endpoint);
+                        usleep(20000);
+                        rc = submit_reader(r);
+                        if (!rc) { r->io_errors = 0; rc = 0; continue; }
+                    }
+                    if (rc != LIBUSB_ERROR_NO_DEVICE && rc != LIBUSB_ERROR_OTHER) {
+                        trace("read_retry_deferred", phase, rc);
+                        r->retry_after = clock_now() + 0.2;
+                        rc = 0;
+                        continue;
+                    }
+                }
             }
             /* Right after the host confirmed a re-linked remote (05 00 01 01) one endpoint
              * stalled and the session ended (2026-11-27 19:46:52). A stall is the device asking
@@ -364,6 +380,7 @@ int main(int argc, char **argv) {
             if (rc) goto cleanup;
             r->retry_after = 0;
             r->stalls = 0;
+            r->io_errors = 0;
             if (transferred < 0 || transferred > r->size) { rc = LIBUSB_ERROR_IO; goto cleanup; }
             memcpy(bytes, r->buffer, (size_t)transferred);
             rc = submit_reader(r);
@@ -406,6 +423,15 @@ int main(int argc, char **argv) {
                 if (rc) goto cleanup;
                 phase = is_pid_0601 ? 2 : 1; deadline = clock_now() + 8;
                 session_start = 0; last_audio = 0; implicit_stream = 0; ignored_audio_logged = 0;
+            } else if (!is_pid_0601 && phase != 0 && transferred >= 3 && bytes[0] == 1 && bytes[1] == 0x82
+                       && (bytes[2] & 0x0f) == 3 && !(transferred >= 7 && bytes[6] == 0)) {
+                /* XFDA400_B firmware re-enumerates (USB reset) ~0.87 s after an unacknowledged
+                 * 01 82 03 ... 01 00 78 packet (e.g. button bounce or rapid re-press while phase!=0).
+                 * ACK it immediately with 01 82 01 00 so the receiver does not drop off USB. */
+                trace("vendor_request_ack_busy", phase, 0);
+                rc = command_timeout(handle, 0x82, 1, 0, VOICE_STOP_TIMEOUT_MS);
+                if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
+                if (rc) { trace("vendor_request_ack_failed", phase, rc); rc = 0; }
             } else if (phase == 1 && transferred >= 4 && !memcmp(bytes, "\x01\x08\x01\x00", 4)) {
                 rc = command(handle, 1, 1, 0);
                 if (rc) goto cleanup;
@@ -457,7 +483,7 @@ int main(int argc, char **argv) {
                     else { phase = 0; idle_sync = clock_now() + base_idle_sync_s; puts("{\"type\":\"end\"}"); }
                 }
             } else if ((phase == 3 || phase == 4) && transferred >= 2 && bytes[0] == 1 && bytes[1] == 0x81) {
-                if (transferred != 64) { rc = LIBUSB_ERROR_IO; goto cleanup; }
+                if (transferred != 64) { trace("audio_short_drop", phase, transferred); continue; }
                 if (is_pid_0601 || !is_audio_filler(bytes)) {
                     if (phase == 3) {
                         if (!last_audio) trace("audio_first", phase, bytes[46]);
@@ -503,7 +529,7 @@ int main(int argc, char **argv) {
                 if (rc) { trace("voice_keepalive_failed", phase, rc); rc = 0; }
                 keepalive = now + IDLE_SYNC_0601_SECONDS;
             } else {
-                unsigned int ka_timeout = implicit_stream ? VOICE_KEEPALIVE_TIMEOUT_MS : 1000;
+                unsigned int ka_timeout = VOICE_KEEPALIVE_TIMEOUT_MS;
                 rc = command_timeout(handle, 10, 84, 69, ka_timeout);
                 if (rc == LIBUSB_ERROR_NO_DEVICE) goto cleanup;
                 if (rc) {
