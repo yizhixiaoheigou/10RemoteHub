@@ -266,6 +266,60 @@ fn usb_0416_batch_xfda400_streams_without_handshake_acks() {
     assert_eq!(filler_s.tick(23_100).commands.len(), 1);
 }
 
+/// 回归测试：0416:0602 (XFDA400_B) 按住模式下，松手后 120ms 补发第 2 次停止帧、
+/// 握手 80ms 无隐式音频时主动补发 `01 01 01 00`、以及 Stopping 排空期内支持立即重开。
+#[test]
+fn usb_0416_0602_hold_double_stop_handshake_kick_and_stopping_restart() {
+    let mut s = Usb0416VoiceSession::new();
+    let audio_pkt = {
+        let mut p = vec![0u8; 64];
+        p[0..6].copy_from_slice(&[0x01, 0x81, 0x01, 0x00, 0x00, 0x00]);
+        p[46..50].copy_from_slice(&1u32.to_le_bytes());
+        p
+    };
+
+    // 1. 握手 80ms 内若未收到隐式音频，主动下发一次 `01 01 01 00` 拉起语音流
+    assert_eq!(s.request_start(1_000).commands.len(), 2);
+    assert_eq!(s.phase(), Usb0416Phase::HandshakeStep1);
+    assert!(s.tick(1_050).commands.is_empty());
+    let kick = s.tick(1_080);
+    assert_eq!(kick.commands, vec![pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00])]);
+    // 同一轮握手只补发一次，不重复下发
+    assert!(s.tick(1_130).commands.is_empty());
+    // 随后收到首帧音频进入 Streaming，不再重复发送 `01 01 01 00`
+    let open = s.feed_report(&audio_pkt, 1_140);
+    assert_eq!(open.voice, Some(true));
+    assert!(open.commands.is_empty());
+    assert_eq!(s.phase(), Usb0416Phase::Streaming);
+
+    // 2. 松手后先发第 1 次停止帧，在 Stopping 120ms 时补发第 2 次停止帧，400ms 后回到 Idle
+    let stop1 = s.request_stop(2_000);
+    assert_eq!(stop1.voice, Some(false));
+    assert_eq!(stop1.commands, vec![Usb0416VoiceSession::stop_frame()]);
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+    assert!(s.tick(2_080).commands.is_empty());
+    let stop2 = s.tick(2_120);
+    assert_eq!(stop2.commands, vec![Usb0416VoiceSession::stop_frame()]);
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+    // 不重复补发第 3 次停止帧
+    assert!(s.tick(2_250).commands.is_empty());
+    let _ = s.tick(2_400);
+    assert_eq!(s.phase(), Usb0416Phase::Idle);
+
+    // 3. 在 Stopping 排空期内（<400ms）快速再次按下，应立即进入 HandshakeStep1 而不是丢弃音频
+    let _ = s.request_start(3_000);
+    let _ = s.feed_report(&audio_pkt, 3_030);
+    let _ = s.request_stop(3_500);
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+    let repress = s.feed_report(&[0x01, 0x82, 0x03, 0, 0, 0, 0x01, 0x00, 0x78], 3_650);
+    assert_eq!(repress.receiver_voice_key, Some(true));
+    assert_eq!(repress.commands.len(), 2);
+    assert_eq!(s.phase(), Usb0416Phase::HandshakeStep1);
+    let reopened = s.feed_report(&audio_pkt, 3_690);
+    assert_eq!(reopened.voice, Some(true));
+    assert_eq!(s.phase(), Usb0416Phase::Streaming);
+}
+
 #[test]
 fn usb_0416_0601_xfrb303_voice_session_full_lifecycle() {
     use remotehub_core::protocols::{

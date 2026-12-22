@@ -4480,6 +4480,41 @@ fn receiver_voice_key_report_alone_drives_toggle_mode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 回归测试：按住（Hold）模式下松手后 80ms 以上的快速再按不应被 600ms 抖动窗口吞掉，
+/// 而 80ms 内的微动抖动仍需过滤；切换（Toggle）模式继续保留 600ms 防抖保护。
+#[test]
+fn receiver_voice_key_hold_allows_rapid_repress_while_toggle_keeps_600ms_bounce_guard() {
+    // 1. 按住模式：松手后 40ms 抖动被忽略，150ms 后的新一轮按住正常触发开流
+    let (mut hold_eng, hold_plat, hold_dir) = receiver_engine("hold-repress", RecordMode::Hold);
+    let (cmd, _) = hold_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_000, &hold_plat);
+    assert_eq!(cmd, Some(true));
+    hold_eng.handle_source_event_from(RECEIVER, SourceEvent::VoiceStart, 1_030, &hold_plat);
+    let (cmd, _) = hold_eng.handle_source_event_from(RECEIVER, receiver_key(false), 1_500, &hold_plat);
+    assert_eq!(cmd, Some(false));
+    hold_eng.handle_source_event_from(RECEIVER, SourceEvent::VoiceEnd, 1_510, &hold_plat);
+
+    // 40ms 内的微动抖动应被过滤
+    let (cmd, _) = hold_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_540, &hold_plat);
+    assert_eq!(cmd, None);
+
+    // 150ms 后快速连按应正常请求开流（原 600ms 窗口会吞掉这次按下）
+    let (cmd, _) = hold_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_650, &hold_plat);
+    assert_eq!(cmd, Some(true));
+    let _ = std::fs::remove_dir_all(&hold_dir);
+
+    // 2. 切换模式：松手后 300ms 的抖动仍被 600ms 窗口过滤，不会误停刚开启的录音
+    let (mut tog_eng, tog_plat, tog_dir) = receiver_engine("toggle-bounce", RecordMode::Toggle);
+    let (cmd, _) = tog_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_000, &tog_plat);
+    assert_eq!(cmd, Some(true));
+    let (cmd, _) = tog_eng.handle_source_event_from(RECEIVER, receiver_key(false), 1_150, &tog_plat);
+    assert_eq!(cmd, None);
+    tog_eng.handle_source_event_from(RECEIVER, SourceEvent::VoiceStart, 1_170, &tog_plat);
+    // 距离松手 300ms（<600ms）的抖动不应停止录音
+    let (cmd, _) = tog_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_450, &tog_plat);
+    assert_eq!(cmd, None);
+    let _ = std::fs::remove_dir_all(&tog_dir);
+}
+
 /// With 「按住说话」 that batch gives no audio while the key is held: say once what to change.
 #[test]
 fn hold_press_without_receiver_audio_hints_toggle_mode_once() {

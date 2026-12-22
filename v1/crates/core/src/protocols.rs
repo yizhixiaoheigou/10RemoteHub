@@ -378,6 +378,10 @@ pub struct Usb0416VoiceSession {
     stop_sent_ms: u64,
     stop_deadline_ms: u64,
     alternate_stop_sent: bool,
+    // 记录进入 HandshakeStep1 的时间戳，用于检测按住无声并主动补发开流命令
+    handshake_start_ms: u64,
+    // 标记本次握手是否已主动补发过 `01 01 01 00` 开流帧，避免重复下发
+    handshake_kick_sent: bool,
     implicit_stream: bool,
     last_seq: Option<u32>,
     pub gaps: u32,
@@ -412,6 +416,8 @@ impl Usb0416VoiceSession {
             stop_sent_ms: 0,
             stop_deadline_ms: 0,
             alternate_stop_sent: false,
+            handshake_start_ms: 0,
+            handshake_kick_sent: false,
             implicit_stream: false,
             last_seq: None,
             gaps: 0,
@@ -514,7 +520,10 @@ impl Usb0416VoiceSession {
     /// Host-initiated start (e.g. voice key pressed on another interface).
     pub fn request_start(&mut self, now_ms: u64) -> ReportEvents {
         let mut ev = ReportEvents::default();
-        if self.phase == Usb0416Phase::Idle {
+        // 仅对 0416:0602 允许在 Stopping 排空阶段直接响应新的按住请求，避免快速连按时丢弃新一轮音频
+        if self.phase == Usb0416Phase::Idle
+            || (self.variant == Usb0416Variant::Pid0602 && self.phase == Usb0416Phase::Stopping)
+        {
             match self.variant {
                 Usb0416Variant::Pid0601 => {
                     ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
@@ -527,6 +536,8 @@ impl Usb0416VoiceSession {
                     self.phase = Usb0416Phase::HandshakeStep1;
                 }
             }
+            self.handshake_start_ms = now_ms;
+            self.handshake_kick_sent = false;
             self.implicit_stream = false;
             self.deadline_ms = now_ms.saturating_add(USB_0416_HANDSHAKE_TIMEOUT_MS);
         }
@@ -579,7 +590,8 @@ impl Usb0416VoiceSession {
             if data.len() >= min_audio_len
                 && matches!(self.phase, Usb0416Phase::HandshakeStep1 | Usb0416Phase::HandshakeStep2)
             {
-                if self.phase == Usb0416Phase::HandshakeStep1 {
+                // 若此前尚未主动补发开流帧，则在此补发一次 `01 01 01 00` 确认开流
+                if self.phase == Usb0416Phase::HandshakeStep1 && !self.handshake_kick_sent {
                     ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
                 }
                 self.open_stream(now_ms, self.variant == Usb0416Variant::Pid0602);
@@ -686,7 +698,11 @@ impl Usb0416VoiceSession {
                 }
                 return ev;
             }
-            if self.phase == Usb0416Phase::Idle {
+            // 仅对 0416:0602 在 Stopping 排空期收到新的按下事件时直接开启新一轮握手，防止吞掉后续音频帧
+            if self.phase == Usb0416Phase::Idle
+                || (self.variant == Usb0416Variant::Pid0602
+                    && self.phase == Usb0416Phase::Stopping)
+            {
                 match self.variant {
                     Usb0416Variant::Pid0601 => {
                         ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
@@ -699,6 +715,8 @@ impl Usb0416VoiceSession {
                         self.phase = Usb0416Phase::HandshakeStep1;
                     }
                 }
+                self.handshake_start_ms = now_ms;
+                self.handshake_kick_sent = false;
                 self.implicit_stream = false;
                 self.deadline_ms = now_ms.saturating_add(USB_0416_HANDSHAKE_TIMEOUT_MS);
                 return ev;
@@ -773,12 +791,31 @@ impl Usb0416VoiceSession {
         }
 
         if self.phase == Usb0416Phase::Stopping {
+            // 对 0416:0602 (XFDA400_B)，在按住模式松手后补发第 2 次停止帧（01 01 00 00），
+            // 确保接收器完整复位，避免下一次按住说话时无音频输出
+            if self.variant == Usb0416Variant::Pid0602
+                && !self.alternate_stop_sent
+                && now_ms.saturating_sub(self.stop_sent_ms) >= 120
+            {
+                self.alternate_stop_sent = true;
+                ev.commands.push(Self::stop_frame());
+            }
             if now_ms >= self.stop_deadline_ms {
                 self.phase = Usb0416Phase::Idle;
                 self.implicit_stream = false;
                 self.next_idle_sync_ms = now_ms.saturating_add(self.idle_sync_interval_ms());
             }
             return ev;
+        }
+
+        // 若 0416:0602 进入 HandshakeStep1 超过 80ms 仍未收到隐式音频，主动下发一次 `01 01 01 00` 拉起语音流
+        if self.variant == Usb0416Variant::Pid0602
+            && self.phase == Usb0416Phase::HandshakeStep1
+            && !self.handshake_kick_sent
+            && now_ms.saturating_sub(self.handshake_start_ms) >= 80
+        {
+            self.handshake_kick_sent = true;
+            ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
         }
 
         if self.phase == Usb0416Phase::Streaming {
