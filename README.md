@@ -130,7 +130,7 @@ curl -fsSL https://raw.githubusercontent.com/yizhixiaoheigou/10RemoteHub/main/AI
 
 - 不承诺「任何遥控器即插即用」：厂商私有接口的设备会停在「⚠️ 目前无法自动接入」，并给出可以尝试的办法和「复制给 AI 的求助」。
 - App 认不得语音格式的遥控器，只能用电脑麦克风说话。
-- Windows 上普通权限运行的 App 无法向管理员权限的前台窗口发送按键（系统限制）。
+- Windows 上普通权限运行的 App 已通过安装包内置的虚拟键盘驱动（WinUHid）支持向管理员权限窗口发送按键；但切换管理员权限窗口至前台或读取其界面控件仍受 Windows UIPI 系统限制。
 - 尚未实机验证：Intel Mac 安装包还没有在 Intel Mac 上实机安装过；`620A:0407` 在 Windows 上未测。
 - 不提供 Linux 安装包与 iOS 客户端；Android 版支持第 1–3 类遥控器（系统蓝牙连接及 2.4G USB OTG 接收器，不支持外接 USB 蓝牙棒直连第 4 类）。
 

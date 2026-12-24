@@ -18,7 +18,7 @@
 | Use | In short |
 |---|---|
 | 🖥️ **Remote → computer** (macOS / Windows) | Separate Tap / Double-Tap / Hold actions per key: switch apps, send shortcuts, scroll and page, 9-grid panel; hold the voice key to dictate through the remote's microphone |
-| 📱 **Remote → phone / Android TV** (Android 7.0+) | Universal 32/64-bit APK for phones & smart TVs; Bluetooth or USB OTG with single-screen TV mode, LAN web console, box navigation, T9 typing, and Root hardware shortcuts (e.g. Samsung DeX) |
+| 📱 **Remote → phone / Android TV** (Android 7.0+) | Universal 32/64-bit APK for phones & smart TVs; Bluetooth or USB OTG with single-screen TV mode, LAN web console, box navigation, T9 typing, and Shizuku (no-Root) / Root hardware shortcuts (e.g. Samsung DeX) |
 | 📲 **Phone QR / Xiaowei → PC & TV** (no physical remote) | On the same Wi-Fi, turn your phone into a touchpad, air mouse, and custom deck — or speak via WeChat's built-in "Xiaowei" AI |
 
 <p align="center"><img src="v1/docs/images/app-mapping.en.png" alt="Key Mapping screen: click a key on the remote, pick an action on the right" width="100%"></p>
@@ -132,7 +132,7 @@ curl -fsSL https://raw.githubusercontent.com/yizhixiaoheigou/10RemoteHub/main/AI
 
 - Not every remote is guaranteed plug-and-play: devices using unrecognized proprietary protocols stop cleanly with troubleshooting guidance and **Copy Help Request for AI**.
 - Remotes with an unrecognized voice protocol can still trigger dictation using your computer's microphone.
-- On Windows, a non-elevated app cannot inject keystrokes into elevated (Administrator) foreground windows due to Windows UIPI.
+- On Windows, sending keystrokes to elevated (Administrator) windows works via the bundled WinUHid virtual keyboard driver, while switching focus to or inspecting UI elements inside elevated windows remains subject to Windows UIPI.
 - Not yet verified on hardware: the Intel Mac installer has not yet been installed on physical Intel Mac hardware; `620A:0407` has not yet been tested on Windows.
 - No Linux installer or iOS app is provided; the Android app supports Category 1–3 remotes (system Bluetooth and 2.4G USB OTG receivers, excluding Category 4 external USB Bluetooth dongles).
 

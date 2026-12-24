@@ -73,7 +73,7 @@
 | `keys.state: ready`、`voice.code: voice_channel_unavailable` | 按键正常但遥控器麦克风通道没开：Windows 确认「通用设置」里接收器显示「已接管」；或在「语音设置」改用「用电脑麦克风」。 |
 | `voice.code: virtual_mic_missing` 或 `permissions.virtual_mic_installed: false` | 虚拟麦克风没装或未在系统中注册：引导用户到「语音设置」完成虚拟麦克风步骤；macOS 冷开机偶发未注册（`v1.1.4+`）可直接点「语音设置」或「上手引导」里的「修复虚拟麦克风」一键免密重载 `coreaudiod`。 |
 | `voice.code: permission_missing` | macOS 没给蓝牙权限（遥控器麦克风经系统蓝牙时需要）：系统设置 → 隐私与安全性 → 蓝牙，允许 10RemoteHub。 |
-| `permissions.accessibility_granted: false` / `input_monitoring_granted: false` | macOS 缺「辅助功能」（执行映射）或「输入监控」（读取普通遥控器、添加时试按）：引导用户到系统设置打开开关后重开 App。注：`v1.1.4` 起切换为苹果官方 Developer ID 正式签名并公证，从 `1.1.3` 或更早自签版首次覆盖升级后，启动会自动弹出权限确认窗，若列表看似已勾却不生效，点「已勾选仍未生效？」清掉旧条目重勾一次即可（以后再升级权限永久保留）。 |
+| `permissions.accessibility_granted: false` / `input_monitoring_granted: false` | macOS 缺「辅助功能」（执行映射）或「输入监控」（读取普通遥控器、添加时试按）：引导用户到系统设置打开开关后重开 App。注：`v1.1.4` 起切换为苹果官方 Developer ID 正式签名并公证，从 `1.1.3` 或更早自签版首次覆盖升级后，启动（`v1.1.5+` 含开机静默自启）会自动弹出权限确认窗（点「稍后再说」后当前版本不再重复弹出），若列表看似已勾却不生效，点「已勾选仍未生效？」清掉旧条目重勾一次即可（以后再升级权限永久保留）。 |
 | 界面提示「蓝牙棒暂时打不开」（macOS） | 外接蓝牙棒没启用成功：请用户拔下重插后再点「扫描」；同一次插入只自动尝试一次。 |
 
 ### 4. 先判断遥控器属于哪一类
@@ -114,6 +114,7 @@ ID 已知时直接对照：`0416:0602`、`0416:0601`、`1915:1025` → 1，`620A
 **④ 学会了但按了没效果**
 - Mac：系统设置 →「辅助功能」打开 10RemoteHub（若从 `1.1.3` 及更早自签版首次升级到 `1.1.4+` 后列表看似已勾却不生效，点 App 里的「已勾选仍未生效？」清掉重勾一次）。
 - Windows：`v1.1.3+` 安装包已默认内置虚拟键盘驱动（WinUHid），支持管理员权限窗口发键与豆包语音输入法唤醒；若仍对管理员窗口无反应，先在「通用设置」检查虚拟键盘驱动状态或覆盖重装一次最新版。
+- Windows「打开 / 切换应用」偶发切不到前台（例如目标窗口卡死无响应，或当前前台为管理员权限窗口）：`v1.1.5+` 会自动跳过卡死窗口避免拖慢按键引擎、在切换失败时弹出明确提示，并将脱敏排查记录写入 `%LOCALAPPDATA%\RemoteHub\logs\window-toggle.log`（不含应用名与路径，已自动随「导出日志」打包）；让用户导出日志即可定位原因。
 
 **⑤ 语音**
 1. 按语音键，输入法有没有弹出语音输入？没有 → 「语音设置」里的输入法快捷键不对，让用户在输入法里查看语音快捷键后照填。
@@ -122,7 +123,7 @@ ID 已知时直接对照：`0416:0602`、`0416:0601`、`1915:1025` → 1，`620A
    - 「用遥控器麦克风」：私有语音遥控器走虚拟麦克风，输入法选「系统默认」或 Windows「CABLE Output」/ Mac「10RemoteHub Microphone」；标准 USB 麦克风遥控器（如 `1915:1025`）无需虚拟麦克风，说话时 App 会自动临时切到遥控器 USB 麦克风并在说完切回原麦（输入法选「系统默认」或直接固定为该 USB 麦克风）。
 3. 用遥控器麦克风仍不出字，看语音日志 `logs/voice.log`（Windows `%LOCALAPPDATA%\RemoteHub\logs`，Mac `~/Library/Application Support/RemoteHub/logs`，也可在「通用设置 → 导出日志」导出）：
    - `ble start … ble end … chunks=N audio_ms=M`：遥控器的声音有没有到 App。`chunks=0` → 收音链路问题（4 类看蓝牙棒；3 类 Mac 看蓝牙权限）。
-   - `vmic take self_unmuted=… volume_restored=… held_others=… default_mic=…`（Windows，每次说完一行）：`self_unmuted>0` 表示有程序（如微信输入法）在录音时静音过 App，已自动解除；`held_others` 是说话期间被暂时静音、说完已恢复的其他程序；`default_mic=already_virtual_before_take` 表示说话前系统默认麦克风就停在 CABLE Output，让用户在声音设置里切回自己的麦克风；`restore_failed` 同样需手动切回。
+   - `vmic take self_unmuted=… volume_restored=… held_others=… default_mic=…`（Windows，每次说完一行）：`self_unmuted>0` 表示有程序（如微信输入法）在录音时静音过 App，已自动解除；`held_others` 是说话期间被暂时静音、说完已恢复的其他程序；`default_mic=already_virtual_before_take` 表示说话前系统默认麦克风就停在 CABLE Output，让用户在声音设置里切回自己的麦克风；`restore_failed` 同样需手动切回。macOS（`v1.1.5+`）同样在切麦前先落盘保存原默认麦克风，即使说话途中被强杀或崩溃，下次启动也会自动恢复。
    - 2.4G 接收器（`0416:0602` / `0416:0601`）在 Windows / Linux 上收不到声或提前截断，同时看 `logs/usb-0416.log`（仅记接口端点、控制帧与命令耗时，不含音频内容，已自动随「导出日志」打包）。
 4. 按语音键或某个键完全没反应（没有提示、日志里也没有开流），让用户点「通用设置 → 诊断日志 → 录一段给开发者」照提示按几下，把桌面上的「10RemoteHub-按键录制-…txt」发来：里面逐条列出每个按键码和原始字节、接收器自己的语音键报文、开流 / 关流以及程序怎么处理的，一份就能看出是哪一路信号没到。
 5. 还不清楚，Windows 上打开「语音设置 → 录下遥控器的声音」再说一次，对比两段录音：第 1 段（送进虚拟麦克风）没声音 → 遥控器或解码问题；第 1 段有、第 2 段（CABLE Output 收到）没有 → 虚拟麦克风这一段被别的程序干扰；两段都有 → 输入法没在听虚拟麦克风，回到第 2 步查输入法的麦克风选择。「语音设置 → 检查虚拟声卡」可单独确认虚拟麦克风通不通。

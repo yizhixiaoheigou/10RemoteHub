@@ -14,7 +14,7 @@
 | `v1/crates/cli` | MIT | 单二进制 `10remotehub-cli`：直接读写配置，写入后通知正在运行的主程序重新载入 |
 | `v1/crates/ffi-mobile` | MIT | 面向 Android（Kotlin/JNI）与 iOS（Swift）的移动端桥接层：封好 `0416:0602` OTG、`FIBER0D`、`ATV Voice`、`HID mSBC`、通用 BLE HID、WAV 打包、九键词库与配置迁移 |
 | `v1/crates/ble-hci-direct` | MIT | 基于 `nusb` 的外接蓝牙棒直连栈（含 `0BDA:*` 固件搬运与注册、BLE Central、SMP、GATT） |
-| `v1/crates/hal-{macos,windows}` | MIT | 各桌面平台采集、原按键屏蔽、键鼠/AX/UIA 注入、音频路由、系统原生轻量浮窗（macOS AppKit `NSPanel` / Windows Win32 + `gdiplus.dll` 分层窗口，覆盖语音、轻提示、鼠标移动、九键、九宫格、应用切换器 6 类高频浮窗）与原生文件对话框（macOS `NSSavePanel`/`NSOpenPanel`、Windows COM `IFileSaveDialog`/`IFileOpenDialog`）。Windows 内置 `WinUHid` 虚拟 USB 键盘通信与 WASAPI 虚拟麦克风写入线程（`wasapi.rs`，`vmic_state.rs` 崩溃补恢复）；macOS `remotehub-mac-helper` 同时提供受控制台用户校验与限流的 `ReloadAudio` 虚拟麦自愈（四类遥控器见 [docs/REMOTE-TYPES.md](docs/REMOTE-TYPES.md)） |
+| `v1/crates/hal-{macos,windows}` | MIT | 各桌面平台采集、原按键屏蔽、键鼠/AX/UIA 注入、音频路由、系统原生轻量浮窗（macOS AppKit `NSPanel` / Windows Win32 + `gdiplus.dll` 分层窗口，覆盖语音、轻提示、鼠标移动、九键、九宫格、应用切换器 6 类高频浮窗）与原生文件对话框（macOS `NSSavePanel`/`NSOpenPanel`、Windows COM `IFileSaveDialog`/`IFileOpenDialog`）。Windows 内置带本机令牌鉴权与受保护驱动暂存目录的 `WinUHid` / `KeyTap` 通道、带卡死检测与脱敏日志（`logs/window-toggle.log`）的 `toggle_app` 分层切窗，以及 WASAPI 虚拟麦克风写入线程（`wasapi.rs`，`vmic_state.rs` 崩溃补恢复）；macOS 提供默认麦克风切换落盘恢复与受控制台用户校验、限流的 `remotehub-mac-helper` `ReloadAudio` 虚拟麦自愈（四类遥控器见 [docs/REMOTE-TYPES.md](docs/REMOTE-TYPES.md)） |
 | `v1/crates/hal-linux` | MIT | Linux 与 Android-Root 平台层：`evdev`（`EVIOCGRAB`）采集、`/dev/uinput`（X11/Wayland 通用）+ `xdotool` 注入、PipeWire/PulseAudio 零驱动虚拟麦克风（含 `virtual-mic-restore.json` 崩溃落盘恢复与启动失败回滚）、XDG 静默自启动、X11 前台/窗口控制、`udev` 规则与 `remotehub-rootd` 守护进程（Ubuntu 编译与自动化测试通过，待实体遥控器真机验收） |
 | `v1/crates/phone-remote` | MIT | 微信 / 手机局域网扫码遥控电脑服务：WebSocket 协议 v2、配对鉴权与握手前限流、白名单应用/文件门控、内嵌面板配置真源同步，以及带时长/断流/关开关看门狗的语音桥接；停服 / 换配对码时只关发送方向并停止执行被踢连接的指令，监听全部地址时跳过 `127.0.0.1` 已被占的端口，运行记录写 `logs/phone-remote.log`（文字只记字数） |
 | `v1/crates/win-driver-service` | MIT | Windows 轻量化安装期与按需 WinUSB 管理服务（预写 GUID → 安装 → 校验上线 → 卸载自动还原） |
@@ -29,7 +29,7 @@
 3. **配置向前兼容**：`remotes.json` Schema v2 可直接加载并无损迁移 `0.3.x` 配置（含自动移除运行时 `is_fixed_model` 特判、将旧 `app` 动作升级为 `toggle_app`）。
 4. **隐私与去品牌红线**：日志只落盘白名单枚举和数值错误码；遥控器/接收器/蓝牙棒用 ID 称呼，只有谷歌遥控器（`18D1:9450`）与小米万能遥控器（`2717:32B8`）可以写名字。
 5. **对系统的改动必须能恢复**：临时切换默认麦克风、静音其他程序等，先落盘记录再动手，结束时恢复；崩溃或被结束后，下次启动按记录补恢复。只处理自己这条链路上的问题；要改识别软件设置或系统权限时才提示用户。
-6. **更新只信签名清单**：电脑端与 Android 的安装包哈希只取自通过内置发布者公钥验证的 `SHA256SUMS.txt.sig` 或 `latest.json.sig` 清单；官方发布附件下载优先走官网 Cloudflare Pages（`core::updater::OFFICIAL_SITE_DOWNLOAD_BASE`），不通或未同步时自动顺延至 GitHub 直连与代下载线路（`core::updater::GITHUB_DOWNLOAD_MIRRORS` / Android `AppUpdater.DOWNLOAD_MIRRORS`），检查更新在默认 GitHub API 不可达时自动回退官网签名 `latest.json`，线路只转发字节，不改变校验。
+6. **更新只信签名清单**：电脑端与 Android 的安装包哈希与版本号均须通过内置发布者公钥验证的 `SHA256SUMS.txt.sig` 或 `latest.json.sig` 绑定核验（配置备份导入禁止覆盖更新源地址，防止降级或指向恶意源）；官方发布附件下载优先走官网 Cloudflare Pages（`core::updater::OFFICIAL_SITE_DOWNLOAD_BASE`），不通或未同步时自动顺延至 GitHub 直连与代下载线路（`core::updater::GITHUB_DOWNLOAD_MIRRORS` / Android `AppUpdater.DOWNLOAD_MIRRORS`），检查更新在默认 GitHub API 不可达时自动回退官网签名 `latest.json`，线路只转发字节，不改变校验。
 
 ## 3. 移动端能力边界（Android 已通过小米 14 实机验证并提供正式版 APK；iOS 为规划）
 

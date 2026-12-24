@@ -8,13 +8,13 @@
   },
   {
    "path": "AI-GUIDE.en.md",
-   "size": 18920,
-   "sha256": "937e439b482378c36a26df1e73d54fc9d85a01fb7ba0e5ec8409ea55ce980725"
+   "size": 19608,
+   "sha256": "b22e41afb0a6d70f8e80c4562354081b1e1dfc974c140091a6a5414a14cea693"
   },
   {
    "path": "AI-GUIDE.md",
-   "size": 19886,
-   "sha256": "b5be83df65fa4a32e4442e09783790d779cec0624fbcb571c562373b36ca034e"
+   "size": 20568,
+   "sha256": "95b54d828bacfdc137d9bd9e3f0a38057fb7fc29fc29e15a388c387da0c89ed7"
   },
   {
    "path": "CHANGELOG.md",
@@ -38,23 +38,23 @@
   },
   {
    "path": "README.en.md",
-   "size": 20312,
-   "sha256": "333066cefa5eacec58cc62068e0ffa6a19ec6abcc48d5da4831188a05e574c60"
+   "size": 20436,
+   "sha256": "1e3fb82536f5c9dfddc5a678054bafda3d765234c56025ac6eea3813fd952d07"
   },
   {
    "path": "README.md",
-   "size": 18746,
-   "sha256": "0085bb7c7f0c50dd0ee5a9ab62ddb0477de24e33a4b8dff9d2fabaefa9287249"
+   "size": 18875,
+   "sha256": "f1189899544c7f23d9b837b19f00f8913aac94afbcbe449461e1aa30d89959b4"
   },
   {
    "path": "SECURITY.en.md",
-   "size": 2156,
-   "sha256": "07f7cbcaba55186b4c39803eee43e7670b2dea8dc806119e96a036b4ba1645d0"
+   "size": 2358,
+   "sha256": "a9bac31d9a787ec6df86f4a15efe99d18db6848faf6475f190bac9b048aeeea9"
   },
   {
    "path": "SECURITY.md",
-   "size": 1645,
-   "sha256": "5e978c567c6f93be3405844e61fadacd0c00236467bdabe62292cd230fcf25a0"
+   "size": 1894,
+   "sha256": "077206607e1759277a44dad1696d6edafef80a9b29ed8a738487fe1853c4ccb7"
   },
   {
    "path": "SKILL.md",
@@ -68,13 +68,13 @@
   },
   {
    "path": "v1/ARCHITECTURE.en.md",
-   "size": 7757,
-   "sha256": "e9f77ab763a146453ab559f8d9445f999ca62ea645889853ab7c8ba91dd102bb"
+   "size": 8052,
+   "sha256": "3d318f05bb29775e48903e0e3785f22ba0e5187ed6859d1826b59ffb8ce35f49"
   },
   {
    "path": "v1/ARCHITECTURE.md",
-   "size": 7635,
-   "sha256": "fcc612558f3b6710a2722e27c29f151b3142e8671a6b9eae5c87e3c8c657884e"
+   "size": 7910,
+   "sha256": "2e92a5991cba3117c426b2f83aef426efd2ea6dd4d4f69b09c8d36e9b916a80e"
   },
   {
    "path": "v1/Cargo.lock",
@@ -98,13 +98,13 @@
   },
   {
    "path": "v1/SKILL.en.md",
-   "size": 16094,
-   "sha256": "39300449b46deef2623f6638ed7e352cc662917f13e5757c02a59f8dda06fc0b"
+   "size": 16782,
+   "sha256": "a514d52d20175208710609227f500bc2f83081c68e734bfcebd361afd883e92b"
   },
   {
    "path": "v1/SKILL.md",
-   "size": 16930,
-   "sha256": "4a5ef926495256c34e8ed074c451e31dc38dbfb55bd71757e4f4039cfdc2e834"
+   "size": 17612,
+   "sha256": "a66d91716a4821b0ddf699f730224470a4cd1237b7ad17417dc25231305892c0"
   },
   {
    "path": "v1/apps/android/app/build.gradle.kts",
@@ -2058,18 +2058,18 @@
   },
   {
    "path": "v1/docs/PARITY-0.3.1.md",
-   "size": 8455,
-   "sha256": "4faef170ef2f140d3d77505d8dca3ca27dae8378fda6013cc33568bfefaa97c5"
+   "size": 8515,
+   "sha256": "5583956bc0a26b4a05e147faca0c82c3c783dafaf9c896ce1bd6082b1eb5a987"
   },
   {
    "path": "v1/docs/REMOTE-TYPES.en.md",
-   "size": 11367,
-   "sha256": "3a329e1d15fbf6cc764d19f4deeee1eefaa1c0c8a4fd33637cc1a511e1a4d8db"
+   "size": 11388,
+   "sha256": "2ee65c20078892b8d28b05ad40c33f3d49114838794b310139e42c84b170ac40"
   },
   {
    "path": "v1/docs/REMOTE-TYPES.md",
-   "size": 11434,
-   "sha256": "5f6d9f1abc4c3c8acaae9ca59bf7745f9c46eb2fb36a778e57b4d42dd49adc7e"
+   "size": 11463,
+   "sha256": "f6dcb738ce8f294c6d20c3bd39af2466ed61f1c2aeead1154c921ee7b5ba2122"
   },
   {
    "path": "v1/docs/images/app-mapping.en.png",

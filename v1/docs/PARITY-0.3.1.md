@@ -13,7 +13,7 @@
 | `libusb_set_configuration` 恢复路径 | 🛠 `feacc7d` | 删除；未配置接收器提示拔插 |
 | 每次安装重启 `coreaudiod` | 🛠 `feacc7d` / `v1.1.4` | 驱动指纹未变时跳过重启；`v1.1.4`（Issue #33）补充检查系统音频列表，若 `10RemoteHub Microphone` 未注册仍兜底重载 `coreaudiod`，并在 App 内新增「修复虚拟麦克风」一键按钮 |
 | 42 个同步命令在主线程执行 | 🛠 `feacc7d` | 全部移到线程池 |
-| 运行日志缺失（`connection.log` 不再写） | 🟡 | helper 写 `/Library/Logs/10RemoteHub/capture.log`，App 已有 `voice.log` / `ble-direct.log` / `ble-system.log` / `keytap.log` / `chat-focus.log` 与「导出日志」；通用连接事件日志仍缺 |
+| 运行日志缺失（`connection.log` 不再写） | 🟡 | helper 写 `/Library/Logs/10RemoteHub/capture.log`，App 已有 `voice.log` / `usb-0416.log` / `ble-direct.log` / `ble-system.log` / `keytap.log` / `chat-focus.log` / `phone-remote.log` / `window-toggle.log` 与「导出日志」；通用连接事件日志仍缺 |
 | 实机验收（Intel Mac 插 `0416:0602`） | ⏳ | 需签名打包后实机安装 |
 
 ## 外壳：托盘、菜单、窗口
