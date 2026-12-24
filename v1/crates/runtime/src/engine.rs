@@ -2889,10 +2889,19 @@ impl RuntimeEngine {
             if cleaned_active_hold {
                 return None;
             }
-            if passthrough_layer {
+            if passthrough_layer && !(is_voice_btn && (self.active_voice_trigger.as_deref() == Some(trigger) || self.voice.is_active() || self.voice.has_pending_remote_start())) {
                 return None;
             }
         }
+
+        // 0d. If the user is releasing the active voice key (e.g. opened a 9-grid / cheatsheet
+        // overlay or entered Mouse Move Mode while holding the voice key), never let an overlay
+        // swallow the key-up and strand the voice take until the 60s safety cap (Audit P1-4).
+        let releasing_active_voice = !down
+            && is_voice_btn
+            && (self.active_voice_trigger.as_deref() == Some(trigger)
+                || self.voice.is_active()
+                || self.voice.has_pending_remote_start());
 
         // 0c. Unconditional release for any held direction or left-drag inside Mouse Move Mode,
         // even if a transient interactive HUD opened while a key was held.
@@ -2937,7 +2946,7 @@ impl RuntimeEngine {
         }
 
         // 1. If an interactive HUD overlay is open, let it intercept navigation & keypad buttons.
-        if self.overlays.is_open() {
+        if !releasing_active_voice && self.overlays.is_open() {
             let (consumed, effect) = self.overlays.handle_button(&eff_btn, down, now_ms);
             if consumed {
                 notes.push(UiNotification::HudChanged(self.hud_snapshot()));
@@ -2948,7 +2957,7 @@ impl RuntimeEngine {
 
         // 1b. Mouse Move Mode intercepts its 5 control keys (up/down/left/right/ok), optional
         // Back exit key, and dedicated opener tap-to-exit. All other keys pass through normally.
-        if self.mouse_move.is_some() {
+        if !releasing_active_voice && self.mouse_move.is_some() {
             enum MmAction {
                 Ignore,
                 MoveTap(i32, i32),

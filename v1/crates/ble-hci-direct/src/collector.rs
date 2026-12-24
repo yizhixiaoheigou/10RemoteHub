@@ -37,8 +37,9 @@ use nusb::transfer::{ControlOut, ControlType, Direction, EndpointType, Recipient
 use remotehub_core::model::RawKeyPacket;
 use remotehub_core::protocols::{
     AtvVoiceSession, BleVoiceFingerprint, FIBER0D_E8_VOICE_FRAME_REPORT,
-    FIBER0D_E8_VOICE_KEY_REPORT, FIBER0D_VOICE_COMMAND_REPORT, FIBER0D_VOICE_FRAME_REPORT,
-    FIBER0D_VOICE_KEY_REPORT, FIBER0D_VOICE_TAIL_MS, Fiber0dSession, GenericBleSession,
+    FIBER0D_E8_VOICE_KEY_REPORT, FIBER0D_REOPEN_GRACE_MS, FIBER0D_VOICE_COMMAND_REPORT,
+    FIBER0D_VOICE_FRAME_REPORT, FIBER0D_VOICE_KEY_REPORT, FIBER0D_VOICE_TAIL_MS, Fiber0dSession,
+    GenericBleSession,
     HID_MSBC_AUDIO_REPORTS, HID_MSBC_CONN_INTERVAL, HID_MSBC_CONTROL_REPORT,
     HID_MSBC_ENABLE_REPORT, HidMsbcSession, ReportEvents, VoiceProtocolId, fallback_ble_pair,
     has_fiber0d_e8_report_structure, parse_pnp_id, select_ble_voice_protocol,
@@ -2194,19 +2195,39 @@ impl AttRequestQueue {
             self.pending = Some((kind, now));
             return Some((kind, pdu));
         }
-        // Coalesce queued writes to the same stream-control handle (latest state wins).
-        if matches!(
-            kind,
-            AttPendingKind::HidMsbcWrite { .. } | AttPendingKind::Fiber0dWrite { .. }
-        ) {
+        // Coalesce queued HID mSBC writes (latest state wins); for FIBER0D only drop exact
+        // duplicate back-to-back writes so a `[0x00, 0x01]` cap-reopen pair stays intact.
+        if matches!(kind, AttPendingKind::HidMsbcWrite { .. }) {
             if let Some(slot) = self.queued.iter_mut().find(|(k, _)| *k == kind) {
                 slot.1 = pdu;
                 return None;
             }
+        } else if matches!(kind, AttPendingKind::Fiber0dWrite { .. })
+            && self
+                .queued
+                .back()
+                .is_some_and(|(k, prev)| *k == kind && *prev == pdu)
+        {
+            return None;
         }
-        if self.queued.len() < 8 {
-            self.queued.push_back((kind, pdu));
+        // If queue is full, evict oldest queued stream-control command(s) so the latest state
+        // (especially a stop/mic-off command) is never dropped (Audit P2-7).
+        if self.queued.len() >= 8 {
+            if matches!(kind, AttPendingKind::Fiber0dWrite { .. }) {
+                if let Some(pos) = self
+                    .queued
+                    .iter()
+                    .position(|(k, _)| matches!(k, AttPendingKind::Fiber0dWrite { .. }))
+                {
+                    self.queued.remove(pos);
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
         }
+        self.queued.push_back((kind, pdu));
         None
     }
 
@@ -2225,10 +2246,31 @@ impl AttRequestQueue {
         Some((kind, pdu))
     }
 
-    /// Complete the in-flight ATT Request when `ATT_OP_READ_RSP`, `ATT_OP_WRITE_RSP`, or
-    /// `ATT_OP_ERROR_RSP` arrives, returning which request it matched.
-    fn finish_pending(&mut self) -> Option<AttPendingKind> {
-        self.pending.take().map(|(k, _)| k)
+    /// Complete the in-flight ATT Request ONLY when the incoming response opcode matches what is
+    /// pending (Audit P2-8), preventing a late response from an expired request from consuming a
+    /// different subsequent request.
+    fn finish_matching(&mut self, op: u8, error_req_op: Option<u8>) -> Option<AttPendingKind> {
+        let (kind, _) = self.pending?;
+        let matches = match (kind, op) {
+            (AttPendingKind::BatteryRead, ATT_OP_READ_RSP) => true,
+            (
+                AttPendingKind::HidMsbcWrite { .. } | AttPendingKind::Fiber0dWrite { .. },
+                ATT_OP_WRITE_RSP,
+            ) => true,
+            (AttPendingKind::BatteryRead, ATT_OP_ERROR_RSP) => {
+                error_req_op == Some(ATT_OP_READ_REQ)
+            }
+            (
+                AttPendingKind::HidMsbcWrite { .. } | AttPendingKind::Fiber0dWrite { .. },
+                ATT_OP_ERROR_RSP,
+            ) => error_req_op == Some(ATT_OP_WRITE_REQ),
+            _ => false,
+        };
+        if matches {
+            self.pending.take().map(|(k, _)| k)
+        } else {
+            None
+        }
     }
 
     /// Expire an unanswered ATT Request after [`ATT_REQUEST_TIMEOUT`].
@@ -2284,6 +2326,7 @@ struct ActiveBleConn {
     session: ActiveBleSession,
     smp: SmpJustWorksInitiator,
     fiber0d_tail_deadline: Option<Instant>,
+    fiber0d_reopen_deadline: Option<Instant>,
     /// HID mSBC stream-command report 4 (value handle + characteristic properties).
     hid_msbc_cmd_handle: Option<u16>,
     hid_msbc_cmd_props: Option<u8>,
@@ -3602,6 +3645,7 @@ fn run_ble_supervisor(
                         session,
                         smp,
                         fiber0d_tail_deadline: None,
+                        fiber0d_reopen_deadline: None,
                         hid_msbc_cmd_handle: gatt.layout.hid_msbc_cmd_handle,
                         hid_msbc_cmd_props: gatt.layout.hid_msbc_cmd_props,
                         battery_handle: gatt.layout.battery_handle,
@@ -3660,6 +3704,9 @@ fn run_ble_supervisor(
                         match &mut conn.session {
                             ActiveBleSession::Fiber0d { session, .. } => {
                                 session.set_toggle_mode(toggle);
+                                if toggle {
+                                    conn.fiber0d_reopen_deadline = None;
+                                }
                             }
                             ActiveBleSession::Atv { voice, .. } => {
                                 voice.set_toggle_mode(toggle);
@@ -3701,6 +3748,7 @@ fn run_ble_supervisor(
                                 }
                                 if !enabled {
                                     conn.fiber0d_tail_deadline = None;
+                                    conn.fiber0d_reopen_deadline = None;
                                 }
                                 emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                             }
@@ -3803,6 +3851,7 @@ fn run_ble_supervisor(
                                         stop_ev.voice = fin_ev.voice;
                                     }
                                     conn.fiber0d_tail_deadline = None;
+                                    conn.fiber0d_reopen_deadline = None;
                                     stop_ev
                                 };
                                 if let Some(h) = *cmd_handle {
@@ -3917,6 +3966,9 @@ fn run_ble_supervisor(
                     let _ = l.send_att(conn.handle, &encode_att_write_cmd(*tx_handle, c));
                 }
             }
+            // Audit P2-4: only confirm a deferred FIBER0D reopen once the loop actually goes idle
+            // (after `recv_timeout` saw no already-buffered ACL packets), so a queued keyboard
+            // key-up that arrived while `on_event` waited on the engine lock is processed first.
             if let Some(deadline) = conn.fiber0d_tail_deadline {
                 if Instant::now() >= deadline {
                     conn.fiber0d_tail_deadline = None;
@@ -4028,7 +4080,8 @@ fn run_ble_supervisor(
                         {
                             let now = Instant::now();
                             let op = acl[8];
-                            let matched = conn.att_queue.finish_pending();
+                            let err_req_op = (op == ATT_OP_ERROR_RSP).then(|| acl.get(9).copied()).flatten();
+                            let matched = conn.att_queue.finish_matching(op, err_req_op);
                             match matched {
                                 Some(AttPendingKind::BatteryRead) => {
                                     let level = (op == ATT_OP_READ_RSP)
@@ -4154,6 +4207,16 @@ fn run_ble_supervisor(
                                                 } else if !session.ending {
                                                     conn.fiber0d_tail_deadline = None;
                                                 }
+                                                if session.reopen_pending
+                                                    && conn.fiber0d_reopen_deadline.is_none()
+                                                {
+                                                    conn.fiber0d_reopen_deadline = Some(
+                                                        Instant::now()
+                                                            + Duration::from_millis(FIBER0D_REOPEN_GRACE_MS),
+                                                    );
+                                                } else if !session.reopen_pending {
+                                                    conn.fiber0d_reopen_deadline = None;
+                                                }
                                                 emit_ble_events(
                                                     &peer_sid,
                                                     conn.vid,
@@ -4236,7 +4299,54 @@ fn run_ble_supervisor(
                             }
                         }
                     }
-                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(_) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // Audit P2-4: confirm a deferred FIBER0D reopen only after `acl_rx` has
+                        // drained cleanly with no buffered packets waiting, so a queued keyboard
+                        // key-up is always processed before deciding to reopen the mic stream.
+                        if let Some(deadline) = conn.fiber0d_reopen_deadline {
+                            if Instant::now() >= deadline {
+                                conn.fiber0d_reopen_deadline = None;
+                                if let ActiveBleSession::Fiber0d {
+                                    session,
+                                    cmd_handle,
+                                    cmd_props,
+                                } = &mut conn.session
+                                {
+                                    let ev = session.confirm_reopen(session_ms());
+                                    if let Some(ch_h) = *cmd_handle {
+                                        let now = Instant::now();
+                                        for c in &ev.commands {
+                                            let (pdu, is_req) =
+                                                encode_fiber0d_cmd_write(ch_h, *cmd_props, c);
+                                            l.diag.line(&format!(
+                                                "fiber0d tx {} op={} props={:?} (confirm reopen)",
+                                                hex_prefix(c, c.len()),
+                                                if is_req { "req" } else { "cmd" },
+                                                cmd_props.map(|p| format!("0x{p:02X}"))
+                                            ));
+                                            if is_req {
+                                                conn.att_queue.enqueue_and_send(
+                                                    l,
+                                                    conn.handle,
+                                                    AttPendingKind::Fiber0dWrite { handle: ch_h },
+                                                    pdu,
+                                                    now,
+                                                );
+                                            } else {
+                                                let _ = l.send_att(conn.handle, &pdu);
+                                            }
+                                        }
+                                    }
+                                    if !ev.is_empty() {
+                                        emit_ble_events(
+                                            &peer_sid, conn.vid, conn.pid, ev, None, &on_event,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         transport_lost = true;
                     }
@@ -4518,6 +4628,7 @@ fn run_ble_supervisor(
                                         session: sess,
                                         smp,
                                         fiber0d_tail_deadline: None,
+                                        fiber0d_reopen_deadline: None,
                                         hid_msbc_cmd_handle: gatt.layout.hid_msbc_cmd_handle,
                                         hid_msbc_cmd_props: gatt.layout.hid_msbc_cmd_props,
                                         battery_handle: gatt.layout.battery_handle,
@@ -4929,11 +5040,33 @@ mod dis_text_tests {
         );
 
         // Battery response settles BatteryRead and unlocks the queued Write Request.
-        assert_eq!(q.finish_pending(), Some(AttPendingKind::BatteryRead));
+        // A mismatched late WRITE_RSP while BatteryRead is pending MUST be ignored (Audit P2-8).
+        assert_eq!(q.finish_matching(super::ATT_OP_WRITE_RSP, None), None);
+        assert!(q.is_busy());
+        assert_eq!(
+            q.finish_matching(super::ATT_OP_READ_RSP, None),
+            Some(AttPendingKind::BatteryRead)
+        );
         assert_eq!(
             q.pop_next(t0 + Duration::from_millis(20)),
             Some((AttPendingKind::HidMsbcWrite { handle: h }, vec![0x12, 0]))
         );
+
+        // Overflow test (Audit P2-7): FIBER0D queue keeps newest stop command when full.
+        let mut fq = AttRequestQueue::default();
+        assert!(fq.push(AttPendingKind::Fiber0dWrite { handle: h }, vec![0x12, 1], t0).is_some());
+        for i in 0..10u8 {
+            let _ = fq.push(AttPendingKind::Fiber0dWrite { handle: h }, vec![0x12, i % 2], t0);
+        }
+        let _ = fq.push(AttPendingKind::Fiber0dWrite { handle: h }, vec![0x12, 0x00], t0);
+        let mut last = None;
+        while let Some((_, pdu)) = {
+            let _ = fq.finish_matching(super::ATT_OP_WRITE_RSP, None);
+            fq.pop_next(t0)
+        } {
+            last = Some(pdu);
+        }
+        assert_eq!(last, Some(vec![0x12, 0x00]), "newest stop command must not be evicted");
 
         // An unanswered ATT Request expires after ATT_REQUEST_TIMEOUT so the channel never wedges.
         assert_eq!(q.expire_if_timed_out(t0 + Duration::from_secs(1)), None);

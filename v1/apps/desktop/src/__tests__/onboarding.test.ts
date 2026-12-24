@@ -333,4 +333,24 @@ describe("evaluateStartupOnboarding (macOS v1.1.4 Developer ID re-grant)", () =>
       markCompleted: false,
     });
   });
+
+  it("respects per-version macOS re-grant dismissal so low-memory window rebuilds do not re-nag", () => {
+    const dismissed = evaluateStartupOnboarding({
+      isMac: true,
+      isWin: false,
+      onboardingCompleted: true,
+      macRegrantDismissed: true,
+      permissions: {
+        accessibility_granted: false,
+        input_monitoring_granted: false,
+        virtual_mic_installed: true,
+        driver_service_installed: false,
+        platform: "darwin",
+      },
+      status: null,
+      remotes: [SAMPLE_REMOTE],
+      activeRemote: SAMPLE_REMOTE,
+    });
+    expect(dismissed.open).toBe(false);
+  });
 });

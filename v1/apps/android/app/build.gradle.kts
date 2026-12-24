@@ -12,8 +12,8 @@ android {
         applicationId = "org.remotehub.android"
         minSdk = 24
         targetSdk = 35
-        versionCode = 110
-        versionName = "1.1.4"
+        versionCode = 111
+        versionName = "1.1.5"
 
         val configuredAbis = (project.findProperty("abiFilters") as String?)
             ?.split(",")

@@ -478,6 +478,7 @@ class PhoneRemoteServer(
     private val kickEpoch = AtomicLong(0L)
     private val nextConnId = AtomicLong(1L)
     private val activeHandlers = AtomicInteger(0)
+    private val unauthedPerIp = ConcurrentHashMap<String, AtomicInteger>()
     private val boundPort = AtomicInteger(0)
 
     @Volatile
@@ -560,7 +561,8 @@ class PhoneRemoteServer(
     fun stop() = synchronized(lifecycleLock) {
         if (!running.get() && serverSocket == null) return
         stopping.set(true)
-        broadcast(eventEnvelope("server_closing", emptyMap()))
+        // Audit P1-9: close sockets directly without acquiring per-client writeLocks (which can
+        // block indefinitely on a half-open peer) so stop/disconnect/rotate never cause ANRs.
         kickAllConnections()
         runCatching { serverSocket?.close() }
         serverSocket = null
@@ -613,14 +615,26 @@ class PhoneRemoteServer(
 
     private fun kickAllConnections() {
         kickEpoch.incrementAndGet()
+        // Audit P1-9: close every socket directly without acquiring `entry.writeLock` so a
+        // stalled peer can never block disconnect/token-rotation/stop threads.
         connections.values.forEach { entry ->
-            runCatching {
-                synchronized(entry.writeLock) {
-                    PhoneRemoteWs.sendClose(entry.socket.getOutputStream())
-                }
-            }
-            runCatching { entry.socket.shutdownOutput() }
             runCatching { entry.socket.close() }
+        }
+    }
+
+    private fun tryAcquireUnauthedIp(ip: String): Boolean {
+        val counter = unauthedPerIp.computeIfAbsent(ip) { AtomicInteger(0) }
+        while (true) {
+            val cur = counter.get()
+            if (cur >= 2) return false
+            if (counter.compareAndSet(cur, cur + 1)) return true
+        }
+    }
+
+    private fun releaseUnauthedIp(ip: String) {
+        val counter = unauthedPerIp[ip] ?: return
+        if (counter.decrementAndGet() <= 0) {
+            unauthedPerIp.remove(ip, counter)
         }
     }
 
@@ -628,15 +642,29 @@ class PhoneRemoteServer(
         while (!stopping.get()) {
             try {
                 val socket = ss.accept()
+                val peerIp = socket.inetAddress?.hostAddress ?: "unknown"
                 if (activeHandlers.incrementAndGet() > MAX_CONCURRENT_HANDLERS) {
                     activeHandlers.decrementAndGet()
                     runCatching { socket.close() }
                     continue
                 }
+                if (!tryAcquireUnauthedIp(peerIp)) {
+                    activeHandlers.decrementAndGet()
+                    runCatching { socket.close() }
+                    continue
+                }
                 Thread({
+                    var holdsPreAuth = true
+                    val releasePreAuth = {
+                        if (holdsPreAuth) {
+                            holdsPreAuth = false
+                            releaseUnauthedIp(peerIp)
+                        }
+                    }
                     try {
-                        handleConnection(socket, queue)
+                        handleConnection(socket, queue, releasePreAuth)
                     } finally {
+                        releasePreAuth()
                         activeHandlers.decrementAndGet()
                     }
                 }, "10rh-phone-conn-${socket.port}").apply {
@@ -717,13 +745,17 @@ class PhoneRemoteServer(
         )
     }
 
-    private fun handleConnection(socket: Socket, queue: LinkedBlockingQueue<WorkerTask>) {
+    private fun handleConnection(
+        socket: Socket,
+        queue: LinkedBlockingQueue<WorkerTask>,
+        onAuthed: () -> Unit,
+    ) {
         val connId = nextConnId.getAndIncrement()
         val peer = socket.inetAddress?.hostAddress ?: "unknown"
         var registeredWs = false
         try {
             socket.tcpNoDelay = true
-            socket.soTimeout = 10_000
+            socket.soTimeout = 5_000
             val input = socket.getInputStream()
             val output = socket.getOutputStream()
             when (val outcome = PhoneRemoteWs.readHandshakeOrHttp(input, output)) {
@@ -748,7 +780,7 @@ class PhoneRemoteServer(
 
             if (!sendEnvelope(entry, buildHelloEnvelope())) return
             socket.soTimeout = READ_POLL_MS
-            connectionLoop(entry, input, output, queue)
+            connectionLoop(entry, input, output, queue, onAuthed)
         } catch (_: Exception) {
             // Normal disconnect or malformed client
         } finally {
@@ -1158,6 +1190,7 @@ class PhoneRemoteServer(
         input: java.io.InputStream,
         output: OutputStream,
         queue: LinkedBlockingQueue<WorkerTask>,
+        onAuthed: () -> Unit,
     ) {
         val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
         val myEpoch = kickEpoch.get()
@@ -1168,6 +1201,7 @@ class PhoneRemoteServer(
         var inputAllowedCached = true
         var lastBlockedNotifyAt = 0L
         var inputBlocked = false
+        var preAuthPings = 0
 
         while (!stopping.get() && kickEpoch.get() == myEpoch) {
             val now = System.currentTimeMillis()
@@ -1177,7 +1211,9 @@ class PhoneRemoteServer(
                 return
             }
             val frame = try {
-                val f = PhoneRemoteWs.readFrame(input, fragState)
+                // Audit P2-3: cap unauthenticated WebSocket messages to 64 KiB (12 MB only after auth).
+                val maxBytes = if (entry.authed) PhoneRemoteWs.MAX_WS_MESSAGE_BYTES else 64 * 1024
+                val f = PhoneRemoteWs.readFrame(input, fragState, maxBytes)
                 lastActivity = System.currentTimeMillis()
                 pingSentAt = 0L
                 f
@@ -1206,6 +1242,11 @@ class PhoneRemoteServer(
                 is PhoneRemoteWs.WsFrame.Text -> frame.text
                 is PhoneRemoteWs.WsFrame.Binary, is PhoneRemoteWs.WsFrame.Pong -> continue
                 is PhoneRemoteWs.WsFrame.Ping -> {
+                    // Audit P1-9: cap pre-auth pings so unauthenticated peers cannot flood writes.
+                    if (!entry.authed) {
+                        if (preAuthPings >= 3) continue
+                        preAuthPings += 1
+                    }
                     val ok = runCatching {
                         synchronized(entry.writeLock) { PhoneRemoteWs.sendPong(output, frame.payload) }
                         true
@@ -1246,12 +1287,17 @@ class PhoneRemoteServer(
                 }
                 entry.clientKind = data.str("client", "weixin")
                 entry.authed = true
+                onAuthed()
                 if (!sendEnvelope(entry, ackEnvelope(mid))) return
                 emitStatus()
                 continue
             }
 
             if (mtype == "ping") {
+                if (!entry.authed) {
+                    if (preAuthPings >= 3) continue
+                    preAuthPings += 1
+                }
                 val t = parsed.objVal("data")?.get("t")
                 val pongData = if (t != null) mapOf("t" to t) else emptyMap<String, Any?>()
                 if (!sendEnvelope(entry, envelope("pong", pongData, null))) return

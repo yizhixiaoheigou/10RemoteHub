@@ -564,6 +564,28 @@ fn filename_from_url(url: &str) -> Option<String> {
     }
 }
 
+/// Bind the claimed release version to the installer filename so an attacker cannot pair an
+/// unsigned spoofed version (`v9.9.9`) with an officially signed older installer (`1.0.0`) to
+/// trigger a downgrade (Audit P1-6).
+pub fn asset_filename_matches_version(asset_name: &str, claimed_version: &str) -> bool {
+    let lower_name = asset_name.to_ascii_lowercase();
+    let ver = claimed_version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_ascii_lowercase();
+    if ver.is_empty() {
+        return false;
+    }
+    [
+        format!("-{ver}-"),
+        format!("_{ver}_"),
+        format!("-{ver}."),
+        format!("_{ver}."),
+    ]
+    .iter()
+    .any(|needle| lower_name.contains(needle))
+}
+
 /// Parses either a custom `latest.json` manifest or a GitHub Releases API response.
 pub fn parse_release_manifest(
     raw_json: &str,
@@ -602,6 +624,11 @@ pub fn parse_release_manifest(
             .or_else(|| filename_from_url(&download_url))
             .ok_or_else(|| UpdateError::InvalidManifest("缺少安装包文件名".to_string()))?;
         let asset_name = sanitize_asset_filename(&raw_name)?;
+        if !asset_filename_matches_version(&asset_name, &version) {
+            return Err(UpdateError::InvalidManifest(format!(
+                "安装包文件名（{asset_name}）与声明的版本号（{version}）不匹配，已拒绝"
+            )));
+        }
         let expected_sha256 = match entry.get("sha256").and_then(Value::as_str) {
             Some(h) if !h.trim().is_empty() => Some(normalize_sha256(h)?),
             _ => None,
@@ -693,6 +720,11 @@ pub fn parse_release_manifest(
         let (raw_name, raw_url, size_bytes) =
             best_asset.ok_or_else(|| UpdateError::AssetNotFound(platform_target.to_string()))?;
         let asset_name = sanitize_asset_filename(&raw_name)?;
+        if !asset_filename_matches_version(&asset_name, &version) {
+            return Err(UpdateError::InvalidManifest(format!(
+                "安装包文件名（{asset_name}）与发布标签版本（{version}）不匹配，已拒绝"
+            )));
+        }
         let download_url = validate_update_url(&raw_url, allow_loopback_http)?;
         let release_url = match obj.get("html_url").and_then(Value::as_str) {
             Some(u) if !u.trim().is_empty() => validate_update_url(u, allow_loopback_http)?,

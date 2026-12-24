@@ -383,11 +383,22 @@ impl EtwTarget {
             return None;
         }
         let tx_handle = u16::from_str_radix(parts.next()?, 16).ok()?;
+        if tx_handle == 0 {
+            return None;
+        }
         let hex = parts.next()?;
+        if hex.len() % 2 != 0 || hex.len() > 64 {
+            return None;
+        }
         let first_write = (0..hex.len() / 2)
             .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
+        // Audit P1-2: only bind on the fixed ATV Voice capability query so the keytap service
+        // cannot be asked to match arbitrary ATT writes on unrelated Bluetooth devices.
+        if first_write != crate::protocols::AtvVoiceSession::caps_command() {
+            return None;
+        }
         let voice_handles = parts
             .next()
             .unwrap_or_default()
@@ -396,7 +407,10 @@ impl EtwTarget {
             .map(|h| u16::from_str_radix(h, 16))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
-        (!first_write.is_empty()).then_some(Self {
+        if voice_handles.len() > 8 {
+            return None;
+        }
+        Some(Self {
             tx_handle,
             first_write,
             voice_handles,
@@ -802,6 +816,9 @@ mod tests {
         let t = etw_target();
         assert_eq!(EtwTarget::from_line(&t.to_line()), Some(t));
         assert_eq!(EtwTarget::from_line("target zz 00 1"), None);
+        // Arbitrary non-ATV-caps write bytes must be rejected (Audit P1-2).
+        assert_eq!(EtwTarget::from_line("target 36 01020304 38"), None);
+        assert_eq!(EtwTarget::from_line("target 0 0a0100000303 38"), None);
     }
 
     #[test]

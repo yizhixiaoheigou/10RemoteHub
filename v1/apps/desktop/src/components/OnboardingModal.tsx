@@ -108,7 +108,7 @@ export function evaluateOnboardingReadiness(params: {
     if (needsRemoteMic && !micOk) pendingCount += 1;
     if (!hasRemotes) pendingCount += 1;
     const macCorePermsOk = accessOk && inputOk;
-  const macAllPermsOk = macCorePermsOk && (!needsRemoteMic || micOk);
+    const macAllPermsOk = macCorePermsOk && (!needsRemoteMic || micOk);
     const firstPendingStep = !macAllPermsOk ? 0 : !hasRemotes ? 1 : null;
     return { firstPendingStep, pendingCount, complete: firstPendingStep === null };
   }
@@ -164,16 +164,18 @@ export function evaluateStartupOnboarding(params: {
   isMac: boolean;
   isWin: boolean;
   onboardingCompleted: boolean;
+  macRegrantDismissed?: boolean;
   permissions: PermissionsSnapshot | null;
   status: SourceStatus | null;
   receiver?: UsbReceiverState | null;
   remotes: RemoteData[];
   activeRemote: RemoteData | null;
 }): StartupOnboardingDecision {
-  const { isMac, onboardingCompleted, permissions } = params;
+  const { isMac, onboardingCompleted, macRegrantDismissed = false, permissions } = params;
   if (onboardingCompleted) {
     if (
       isMac &&
+      !macRegrantDismissed &&
       permissions &&
       (!permissions.accessibility_granted || !permissions.input_monitoring_granted)
     ) {
@@ -350,8 +352,8 @@ export function OnboardingModal({
             <div className="rh-card-caption">
               {isMacRegrantMode
                 ? tr(
-                    "你的遥控器和按键配置已完整保留。1.1.4 起升级为苹果官方正式签名，老用户覆盖升级后需重勾一次权限（以后再升级永久保留）。",
-                    "Your remotes and mappings are intact. Starting in v1.1.4, official Apple Developer ID signing requires re-enabling macOS permissions once (future upgrades preserve them)."
+                    "你的遥控器和按键配置已完整保留。当前缺少必需的 macOS 辅助功能或输入监控授权（例如首次切换到苹果官方正式签名或系统重置了权限），请重新确认一次；完成后后续正式签名升级会自动保留。",
+                    "Your remotes and mappings are intact. Required macOS Accessibility or Input Monitoring permission is currently inactive (for example after switching to Apple Developer ID signing or a system reset) — re-enable it once and future signed upgrades will keep it."
                   )
                 : isMac
                   ? tr("macOS 安装包已内置全部组件，只需按下面几步确认即可使用", "All macOS components are bundled — confirm these steps to get started")

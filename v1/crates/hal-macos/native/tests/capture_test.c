@@ -16,7 +16,7 @@ static int scenario, stage, reads, detached, restored, claims, releases, stops, 
 static int descriptor_reads;
 static int ready_syncs, vendor_sent, idle_attempts, announced, announce_acks, handshake_before_ack, halts_cleared, stalled;
 static int xfda_filler_sent, xfda_release_sent, xfda_late_filler_sent, keepalive_attempts, vendor_requests_out, start_acks_out;
-static int hb_0601_out, xfrb_end_sent, xfrb_ack_sent, bounce_vendor_sent;
+static int hb_0601_out, xfrb_end_sent, xfrb_ack_sent, bounce_vendor_sent, deferred_submits;
 static double ticks;
 static struct libusb_transfer *pending_transfers[16];
 static int cancel_requested[16], allocations, freed, submitted, cancelled;
@@ -32,13 +32,14 @@ static int fixture_clock(clockid_t kind, struct timespec *t) {
     else if ((scenario == 24 || scenario == 28) && audio >= 3) step = 0.2;
     else if (scenario == 25 && stage >= 1) step = audio < 5 ? 0.22 : 0.2;
     else if (scenario == 26 && stage == 3 && audio == 0) step = 0.35;
+    else if (scenario == 31) step = 0.15;
     ticks += step;
     t->tv_sec = (time_t)ticks; t->tv_nsec = (long)((ticks - t->tv_sec)*1e9); return 0;
 }
 static ssize_t fixture_read(int fd, void *buffer, size_t size) {
     (void)fd; (void)size; reads++;
     if (reads == 1 && scenario != 14 && scenario != 15 && scenario != 19 && scenario != 20 && scenario != 21
-        && scenario != 24 && scenario != 25 && scenario != 27 && scenario != 28) {
+        && scenario != 24 && scenario != 25 && scenario != 27 && scenario != 28 && scenario != 31) {
         *(char *)buffer = 'S'; return 1;
     }
     if ((scenario == 3 || scenario == 15) && reads == 2) { *(char *)buffer = 'T'; return 1; }
@@ -168,6 +169,12 @@ int libusb_submit_transfer(struct libusb_transfer *transfer) {
     assert(transfer->timeout == 0); // no periodic pipe cancellation while holding a key
     submitted++;
     if ((scenario == 8 && submitted == 3) || (scenario == 10 && submitted == 6)) return LIBUSB_ERROR_IO;
+    // Scenario 31 (Audit P1-5): initial retry of ep 0x81 after LIBUSB_TRANSFER_ERROR fails with
+    // LIBUSB_ERROR_BUSY, forcing `read_retry_deferred`; next attempt after retry_after succeeds.
+    if (scenario == 31 && transfer->endpoint == 0x81 && deferred_submits < 1 && submitted > 5) {
+        deferred_submits++;
+        return LIBUSB_ERROR_BUSY;
+    }
     for (int i = 0; i < 16; ++i) {
         assert(pending_transfers[i] != transfer);
     }
@@ -204,6 +211,12 @@ int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *wait) {
         }
         else if (scenario == 11 && t->endpoint == 0x81 && key_reports < 2) {
             t->status = LIBUSB_TRANSFER_ERROR; key_reports++;
+        }
+        else if (scenario == 31 && t->endpoint == 0x81 && !deferred_submits && key_reports == 0) {
+            t->status = LIBUSB_TRANSFER_ERROR;
+        }
+        else if (scenario == 31 && t->endpoint == 0x81 && deferred_submits >= 1 && key_reports == 0) {
+            memset(data, 0, 8); data[2] = 30; length = 8; key_reports++;
         }
         else if (scenario == 9 && t->endpoint == 0x81) t->status = LIBUSB_TRANSFER_NO_DEVICE;
         else if ((scenario == 6 || scenario == 10) && t->endpoint == 0x81 && key_reports < 4) {
@@ -306,7 +319,7 @@ int main(int argc, char **argv) {
     else if (scenario == 8 || scenario == 9 || scenario == 10) {
         assert(rc && claims == 5 && releases == 5 && restored == 1);
     }
-    else { assert(!rc && detached == 1 && claims == 5 && releases == 5 && restored == 1 && (scenario == 11 || scenario == 20 || scenario == 21 || stops > 0)); }
+    else { assert(!rc && detached == 1 && claims == 5 && releases == 5 && restored == 1 && (scenario == 11 || scenario == 20 || scenario == 21 || scenario == 31 || stops > 0)); }
     assert(freed == allocations);
     for (int i = 0; i < 16; ++i) assert(!pending_transfers[i]);
     if (scenario == 8) assert(cancelled == 2);
@@ -334,5 +347,7 @@ int main(int argc, char **argv) {
     // XFDA400_B mid-take bounced 01 82 03 ... 01 00 78 must be ACKed with 01 82 01 00 without interrupting audio.
     if (scenario == 28) assert(!rc && bounce_vendor_sent == 1 && vendor_requests_out == 2 && start_acks_out == 1 && audio == 3 && stops == 1);
     if (scenario == 29) assert(!rc && claims == 5 && descriptor_reads == 3 && audio > 0);
+    // Scenario 31 (Audit P1-5): deferred retry must keep r->completed = 1 so ep 0x81 re-arms and delivers keys.
+    if (scenario == 31) assert(!rc && deferred_submits == 1 && key_reports == 1);
     return 0;
 }

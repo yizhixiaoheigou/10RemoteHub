@@ -370,6 +370,257 @@ pub fn parse_port_file_content(text: &str) -> Option<(u16, String)> {
     Some((port, token))
 }
 
+/// Shared Windows IPC ACL & bounded-line helpers used by both LocalSystem services
+/// (`10RemoteHubWinUHid` and `10RemoteHubKeyTap`) so `%ProgramData%\10RemoteHub` directories,
+/// staging folders, and `.port` auth token files resist pre-creation, junction hijacking, and
+/// non-interactive/unprivileged token theft (Audit P1-1, P1-2, P1-3, P2-10).
+#[cfg(target_os = "windows")]
+pub(crate) mod ipc_acl {
+    use std::ffi::{OsStr, c_void};
+    use std::io::{self, BufRead};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileAttributesW, INVALID_FILE_ATTRIBUTES, WriteFile,
+    };
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    /// Protected DACL: SYSTEM + Builtin Administrators full control only (inherited to children).
+    pub(crate) const SDDL_ADMIN_ONLY_DIR: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    /// Protected DACL on `%ProgramData%\10RemoteHub`: SYSTEM + Admins full control, Interactive
+    /// Users read+traverse only (blocks user pre-creation/write & non-interactive/network access).
+    pub(crate) const SDDL_IPC_DIR: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;IU)";
+    /// Protected DACL on `.port` files: SYSTEM + Admins full control, Interactive Users read-only.
+    pub(crate) const SDDL_IPC_PORT_FILE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;IU)";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            lpb_dacl_present: *mut i32,
+            p_dacl: *mut *mut c_void,
+            lpb_dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            p_object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(Some(0)).collect()
+    }
+
+    pub(crate) fn is_reparse_point(path: &Path) -> bool {
+        let w = to_wide(path.as_os_str());
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    pub(crate) fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), String> {
+        let sddl_w = to_wide(OsStr::new(sddl));
+        let mut sd: *mut c_void = ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(format!("构造安全描述符失败：{sddl}"));
+        }
+        let mut dacl_present: i32 = 0;
+        let mut dacl: *mut c_void = ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        let got = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        if got == 0 || dacl_present == 0 || dacl.is_null() {
+            unsafe { LocalFree(sd) };
+            return Err("读取安全描述符 DACL 失败".to_string());
+        }
+        let mut path_w = to_wide(path.as_os_str());
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        unsafe { LocalFree(sd) };
+        if rc != 0 {
+            return Err(format!(
+                "设置目录/文件安全权限失败（{}，错误码 {rc}）",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_dir_with_sddl(dir: &Path, sddl: &str) -> Result<(), String> {
+        if is_reparse_point(dir) {
+            let _ = std::fs::remove_dir(dir);
+            if is_reparse_point(dir) {
+                return Err(format!("安全校验失败：检测到目录符号链接/挂载点 {}", dir.display()));
+            }
+        }
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("创建目录失败（{}）：{e}", dir.display()))?;
+        if is_reparse_point(dir) {
+            return Err(format!("安全校验失败：目录为符号链接/挂载点 {}", dir.display()));
+        }
+        apply_sddl_dacl(dir, sddl)
+    }
+
+    pub(crate) fn ensure_admin_only_dir(dir: &Path) -> Result<(), String> {
+        ensure_dir_with_sddl(dir, SDDL_ADMIN_ONLY_DIR)
+    }
+
+    /// Create and write a `.port` file with protected Interactive-User read-only DACL from byte 0.
+    pub(crate) fn write_ipc_port_file(path: &Path, content: &str) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            ensure_dir_with_sddl(parent, SDDL_IPC_DIR)?;
+        }
+        if is_reparse_point(path) || path.exists() {
+            let _ = std::fs::remove_file(path);
+            if is_reparse_point(path) {
+                return Err(format!("安全校验失败：端口文件为符号链接 {}", path.display()));
+            }
+        }
+
+        let sddl_w = to_wide(OsStr::new(SDDL_IPC_PORT_FILE));
+        let mut sd: *mut c_void = ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err("构造端口文件安全描述符失败".to_string());
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let path_w = to_wide(path.as_os_str());
+        let handle = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        unsafe { LocalFree(sd) };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(format!("安全创建端口文件失败：{}", path.display()));
+        }
+        let bytes = content.as_bytes();
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 || written as usize != bytes.len() {
+            let _ = std::fs::remove_file(path);
+            return Err(format!("写入端口文件失败：{}", path.display()));
+        }
+        apply_sddl_dacl(path, SDDL_IPC_PORT_FILE)?;
+        Ok(())
+    }
+
+    /// Read a newline-terminated UTF-8 line with strict byte cap and optional total deadline.
+    pub(crate) fn read_bounded_line<R: BufRead>(
+        reader: &mut R,
+        max_bytes: usize,
+        deadline: Option<Instant>,
+    ) -> io::Result<Option<String>> {
+        let mut out = Vec::with_capacity(128);
+        loop {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "line read deadline"));
+                }
+            }
+            let buf = match reader.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                if out.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if out.len() + take > max_bytes {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+                }
+                out.extend_from_slice(&buf[..take]);
+                reader.consume(take);
+                break;
+            }
+            let n = buf.len();
+            if out.len() + n > max_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+            }
+            out.extend_from_slice(buf);
+            reader.consume(n);
+        }
+        String::from_utf8(out)
+            .map(Some)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8"))
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub use native::{
     default_bundled_winuhid_dir, install_winuhid, invalidate_client_cache, run_winuhid_service,
@@ -908,19 +1159,34 @@ mod native {
 
     /// Elevated: trust cert, create `Root\WinUHid`, install UMDF driver, install & start service.
     pub fn install_winuhid(source_dir: &Path, helper_exe: &Path) -> Result<String, String> {
+        if ipc_acl::is_reparse_point(source_dir) {
+            return Err(format!(
+                "安全校验失败：驱动源目录为符号链接/挂载点（{}）",
+                source_dir.display()
+            ));
+        }
         if !has_complete_driver_package(source_dir) {
             return Err(format!(
                 "未找到完整的 WinUHid 驱动文件包（目录：{}）",
                 source_dir.display()
             ));
         }
+        // Audit P1-3: lock `%ProgramData%\10RemoteHub` and its `winuhid` staging dir with
+        // protected admin-only ACLs (refusing any pre-created reparse points/junctions) BEFORE
+        // copying driver files, importing the certificate, or invoking `DiInstallDriverW`.
+        ipc_acl::ensure_dir_with_sddl(&program_data_dir(), ipc_acl::SDDL_IPC_DIR)?;
         let dst = installed_driver_dir();
-        std::fs::create_dir_all(&dst)
-            .map_err(|e| format!("创建驱动暂存目录失败：{e}"))?;
+        ipc_acl::ensure_admin_only_dir(&dst)?;
         for f in WINUHID_DRIVER_FILES {
             let src_file = source_dir.join(f);
             let dst_file = dst.join(f);
+            if ipc_acl::is_reparse_point(&src_file) {
+                return Err(format!("安全校验失败：驱动源文件 {f} 为符号链接"));
+            }
             if src_file != dst_file {
+                if ipc_acl::is_reparse_point(&dst_file) || dst_file.exists() {
+                    let _ = std::fs::remove_file(&dst_file);
+                }
                 std::fs::copy(&src_file, &dst_file)
                     .map_err(|e| format!("复制驱动文件 {f} 失败：{e}"))?;
             }
@@ -1193,6 +1459,36 @@ mod native {
         Ok(())
     }
 
+    const MAX_WINUHID_CLIENTS: usize = 4;
+    const WINUHID_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+    const WINUHID_MAX_LINE_BYTES: usize = 1024;
+
+    struct ActiveClientGuard(Arc<AtomicUsize>);
+    impl ActiveClientGuard {
+        fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+            let mut cur = counter.load(Ordering::Relaxed);
+            loop {
+                if cur >= MAX_WINUHID_CLIENTS {
+                    return None;
+                }
+                match counter.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Some(Self(Arc::clone(counter))),
+                    Err(next) => cur = next,
+                }
+            }
+        }
+    }
+    impl Drop for ActiveClientGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     fn run_service_body() -> Result<(), String> {
         let dev = Arc::new(Mutex::new(WinUHidKeyboardDevice::open_and_start()?));
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1206,18 +1502,23 @@ mod native {
             .port();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let pf = port_file();
-        if let Some(parent) = pf.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(&pf, format!("{port}\n{token}\n"))
+        // Audit P1-1: write port+token with protected Interactive-User read-only DACL from byte 0.
+        ipc_acl::write_ipc_port_file(&pf, &format!("{port}\n{token}\n"))
             .map_err(|e| format!("写入虚拟键盘端口文件失败：{e}"))?;
 
+        let active_clients = Arc::new(AtomicUsize::new(0));
         while !SVC_STOP.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    // Audit P2-10: cap concurrent TCP handlers to prevent unbounded thread spawning.
+                    let Some(slot) = ActiveClientGuard::try_acquire(&active_clients) else {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    };
                     let dev_clone = Arc::clone(&dev);
                     let tok_clone = token.clone();
                     std::thread::spawn(move || {
+                        let _slot = slot;
                         handle_client(stream, &tok_clone, &dev_clone);
                     });
                 }
@@ -1247,32 +1548,35 @@ mod native {
         // otherwise `read_line` busy-spins at 100% CPU and truncates commands mid-line on WouldBlock!
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(WINUHID_AUTH_TIMEOUT));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let Ok(mut writer) = stream.try_clone() else {
             return;
         };
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
+        let auth_deadline = Instant::now() + WINUHID_AUTH_TIMEOUT;
         let mut authed = false;
 
         loop {
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
+            let line = match ipc_acl::read_bounded_line(
+                &mut reader,
+                WINUHID_MAX_LINE_BYTES,
+                (!authed).then_some(auth_deadline),
+            ) {
+                Ok(None) => break,
+                Ok(Some(l)) => l,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    if SVC_STOP.load(Ordering::Relaxed) {
+                    if !authed || SVC_STOP.load(Ordering::Relaxed) {
                         break;
                     }
                     continue;
                 }
                 Err(_) => break,
-            }
+            };
             let cmd = line.trim().to_string();
-            line.clear();
             if cmd.is_empty() {
                 continue;
             }
@@ -1280,6 +1584,7 @@ mod native {
                 if let Some(tok) = cmd.strip_prefix("AUTH ") {
                     if tok.trim() == expected_token {
                         authed = true;
+                        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(30)));
                         let _ = writer.write_all(b"OK\n");
                         let _ = writer.flush();
                         continue;

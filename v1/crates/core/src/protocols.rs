@@ -53,6 +53,15 @@ pub const FIBER0D_VOICE_KEY_USAGE: &str = "hid:7:234";
 pub const FIBER0D_ALT_VOICE_KEY_USAGE: &str = "hid:7:62";
 pub const FIBER0D_E8_VOICE_KEY_USAGE: &str = "hid:7:173";
 pub const FIBER0D_VOICE_TAIL_MS: u64 = 80;
+/// Grace period after an `0xF8` (`82 03 00`) release report arrives while the keyboard report
+/// still holds the voice key: on a normal release the keyboard key-up arrives within ~1–20 ms
+/// and cancels the reopen; if the key is still held past this window, the firmware hit its
+/// ~20.8 s stream cap (audio keeps flowing for ~0.7 s) and `confirm_reopen()` sends `[0x00, 0x01]`.
+pub const FIBER0D_REOPEN_GRACE_MS: u64 = 120;
+/// Minimum interval between consecutive firmware-cap stream reopens (Audit P2-5): real firmware
+/// stream caps happen around ~20.8 s, so if a firmware echoes `82 03 00` right after `[0x00]`,
+/// refusing a second reopen within 2 seconds prevents an infinite 120 ms open/close loop.
+pub const FIBER0D_MIN_REOPEN_INTERVAL_MS: u64 = 2_000;
 pub const BLE_FALLBACK_VENDOR: u16 = 0xF1BE;
 
 pub const ATV_VOICE_SERVICE: &str = "ab5e0001-5a21-4f05-bc7d-af01f617b664";
@@ -1035,6 +1044,12 @@ pub struct Fiber0dSession {
     pub active: bool,
     pub ending: bool,
     pub toggle_mode: bool,
+    /// True after an `0xF8` `82 03 00` arrived while `voice_key_held` was still true. Cleared if
+    /// the keyboard key-up arrives within [`FIBER0D_REOPEN_GRACE_MS`]; otherwise
+    /// [`Self::confirm_reopen`] reopens the stream (`[0x00, 0x01]`) for the ~20.8 s firmware cap.
+    pub reopen_pending: bool,
+    /// Monotonic timestamp (ms) of the last firmware-cap reopen in this take (rate-limit guard).
+    last_reopen_ms: Option<u64>,
     /// The voice key (`0xEA`, `0x3E`, or `0xAD`) is down in the remote's keyboard report. On
     /// command-driven `0416:0300` batches the firmware caps one stream at ~20.8 s: it reports
     /// `82 03 00` while the key is still down, and a held take reopens until real release.
@@ -1075,6 +1090,8 @@ impl Fiber0dSession {
             active: false,
             ending: false,
             toggle_mode: false,
+            reopen_pending: false,
+            last_reopen_ms: None,
             voice_key_held: false,
         })
     }
@@ -1098,6 +1115,9 @@ impl Fiber0dSession {
 
     pub fn set_toggle_mode(&mut self, toggle: bool) {
         self.toggle_mode = toggle;
+        if toggle {
+            self.reopen_pending = false;
+        }
     }
 
     pub fn key_report_ids(&self) -> BTreeSet<u8> {
@@ -1140,8 +1160,11 @@ impl Fiber0dSession {
     }
 
     fn voice_key_for_report(expected_report: u8, report: u8, data: &[u8]) -> Option<bool> {
+        // Issue #32 (`XFRD0N_M_R01_688_36475`) sends 8-byte `0xF8` voice-key notifications
+        // (`82 03 01/00 00 00 00 00 00`), while earlier batches pad to 20 bytes. Match the
+        // 3-byte command prefix so both 8-byte and 20-byte firmware variants are accepted.
         if report == expected_report
-            && data.len() == 20
+            && data.len() >= 3
             && data[0] == 0x82
             && data[1] == 0x03
             && (data[2] == 0 || data[2] == 1)
@@ -1181,20 +1204,18 @@ impl Fiber0dSession {
             } else {
                 if !down {
                     if !self.auto_streams && self.voice_key_held && self.active && !self.ending {
-                        // The firmware's stream cap, not a release: keep the take and ask for a
-                        // new stream (off, then on); it ends when the keyboard report lets go of
-                        // the voice key. The new stream starts its own fragment sequence.
-                        self.fragments = Fiber0dFragments::new(self.lenient_tail);
-                        if let Some(decoder) = self.decoder.as_mut() {
-                            decoder.reset();
-                        }
-                        return ReportEvents {
-                            commands: vec![vec![0x00], vec![0x01]],
-                            ..Default::default()
-                        };
+                        // Issue #32 release timing guard: on a real key release, `0xF8` (`82 03 00`)
+                        // and the keyboard report key-up arrive within ~1 ms and can reorder. Defer
+                        // the `[0x00, 0x01]` firmware-cap reopen until `FIBER0D_REOPEN_GRACE_MS`
+                        // elapses with `voice_key_held` still true so a normal release never sends
+                        // a spurious close+reopen pair.
+                        self.reopen_pending = true;
+                        return ReportEvents::default();
                     }
+                    self.reopen_pending = false;
                     return self.stop_voice();
                 }
+                self.reopen_pending = false;
                 if self.ending {
                     // Previous Hold tail hadn't finalized before a rapid re-press: finish it first
                     // and emit an ordered [End, Start] boundary (matching V0.3.2 `ble_dongle_reader.py:1752`)!
@@ -1205,6 +1226,7 @@ impl Fiber0dSession {
             }
             self.active = true;
             self.ending = false;
+            self.last_reopen_ms = None;
             self.fragments = Fiber0dFragments::new(self.lenient_tail);
             if let Some(decoder) = self.decoder.as_mut() {
                 decoder.reset();
@@ -1272,6 +1294,9 @@ impl Fiber0dSession {
             })
             .collect();
         // A held take kept past the firmware timeout ends when the key really comes up.
+        if voice_key_up {
+            self.reopen_pending = false;
+        }
         let mut ev = if voice_key_up && (!self.toggle_mode || self.auto_streams) {
             self.stop_voice()
         } else {
@@ -1281,7 +1306,38 @@ impl Fiber0dSession {
         ev
     }
 
+    /// Confirm a deferred firmware-cap stream reopen after [`FIBER0D_REOPEN_GRACE_MS`] elapses
+    /// with the physical voice key still held down in the keyboard report.
+    ///
+    /// `now_ms` enforces a [`FIBER0D_MIN_REOPEN_INTERVAL_MS`] cooldown so a firmware that echoes
+    /// `82 03 00` upon receiving `[0x00]` cannot loop forever; an over-rapid second reopen ends
+    /// the take cleanly instead.
+    pub fn confirm_reopen(&mut self, now_ms: u64) -> ReportEvents {
+        if !self.reopen_pending {
+            return ReportEvents::default();
+        }
+        self.reopen_pending = false;
+        if self.auto_streams || self.toggle_mode || !self.voice_key_held || !self.active || self.ending {
+            return ReportEvents::default();
+        }
+        if let Some(prev) = self.last_reopen_ms {
+            if now_ms.saturating_sub(prev) < FIBER0D_MIN_REOPEN_INTERVAL_MS {
+                return self.stop_voice();
+            }
+        }
+        self.last_reopen_ms = Some(now_ms);
+        self.fragments = Fiber0dFragments::new(self.lenient_tail);
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.reset();
+        }
+        ReportEvents {
+            commands: vec![vec![0x00], vec![0x01]],
+            ..Default::default()
+        }
+    }
+
     pub fn stop_voice(&mut self) -> ReportEvents {
+        self.reopen_pending = false;
         if !self.active || self.ending {
             return ReportEvents::default();
         }
@@ -1301,6 +1357,8 @@ impl Fiber0dSession {
         let was_active = self.active;
         self.active = false;
         self.ending = false;
+        self.reopen_pending = false;
+        self.last_reopen_ms = None;
         ReportEvents {
             voice: was_active.then_some(false),
             ..Default::default()
@@ -1310,6 +1368,7 @@ impl Fiber0dSession {
     pub fn disconnect(&mut self) -> ReportEvents {
         self.hid.clear_state();
         self.voice_key_held = false;
+        self.reopen_pending = false;
         self.finish_voice()
     }
 }
@@ -2016,6 +2075,8 @@ mod round1_voice_toggle_tests {
             auto_streams: false,
             active: false,
             ending: false,
+            reopen_pending: false,
+            last_reopen_ms: None,
             voice_key_held: false,
         };
         let mut key_pkt = [0u8; 20];
@@ -2026,20 +2087,42 @@ mod round1_voice_toggle_tests {
         assert!(down.keys.is_empty() && down.commands.is_empty());
 
         // ~20.8 s: the firmware says released and stops streaming, the keyboard report still
-        // holds the key: the take stays and the microphone is reopened.
+        // holds the key: reopen is armed for the grace window and fires once confirmed.
         key_pkt[2] = 0x00;
-        let timeout = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        let deferred = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        assert!(deferred.commands.is_empty());
+        assert!(deferred.voice.is_none());
+        assert!(s.reopen_pending && s.active && !s.ending);
+        let timeout = s.confirm_reopen(20_920);
         assert_eq!(timeout.commands, vec![vec![0x00], vec![0x01]]);
         assert!(timeout.voice.is_none());
-        assert!(s.active && !s.ending);
+        assert!(!s.reopen_pending && s.active && !s.ending);
 
-        // Real release: `82 03 00` again (still held, so another reopen), then the key comes up
-        // and ends the take.
-        assert_eq!(s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt).commands.len(), 2);
+        // Real release where `82 03 00` arrives right before the keyboard key-up: grace window
+        // prevents a spurious close+reopen, and key-up ends the take with a single `[0x00]`.
+        let early_f8 = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        assert!(early_f8.commands.is_empty());
+        assert!(s.reopen_pending);
         let up = s.feed(1, &[0; 8]);
         assert_eq!(up.commands, vec![vec![0x00]]);
-        assert!(s.ending);
+        assert!(!s.reopen_pending && s.ending);
+        assert!(s.confirm_reopen(25_000).commands.is_empty());
         assert_eq!(s.finish_voice().voice, Some(false));
+
+        // Rapid-reopen cooldown guard (Audit P2-5): if a rogue firmware echoes `82 03 00`
+        // immediately after `[0x00]` (< 2s), second confirm ends the take instead of looping!
+        key_pkt[2] = 0x01;
+        let _ = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        let _ = s.feed(1, &[0, 0, 0xEA, 0, 0, 0, 0, 0]);
+        key_pkt[2] = 0x00;
+        let _ = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        assert_eq!(s.confirm_reopen(50_000).commands, vec![vec![0x00], vec![0x01]]);
+        let _ = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        let throttled = s.confirm_reopen(50_200);
+        assert_eq!(throttled.commands, vec![vec![0x00]]);
+        assert!(s.ending);
+        let _ = s.finish_voice();
+        let _ = s.feed(1, &[0; 8]);
 
         // Without the keyboard report (key never seen down) `82 03 00` ends the take as before.
         key_pkt[2] = 0x01;
@@ -2062,6 +2145,8 @@ mod round1_voice_toggle_tests {
             auto_streams: false,
             active: false,
             ending: false,
+            reopen_pending: false,
+            last_reopen_ms: None,
             voice_key_held: false,
         };
         let mut key_pkt = [0u8; 20];
@@ -2129,6 +2214,8 @@ mod round1_voice_toggle_tests {
             auto_streams: false,
             active: false,
             ending: false,
+            reopen_pending: false,
+            last_reopen_ms: None,
             voice_key_held: false,
         };
         let mut key_pkt = [0u8; 20];
@@ -2301,6 +2388,8 @@ mod round1_voice_toggle_tests {
             auto_streams: false,
             active: false,
             ending: false,
+            reopen_pending: false,
+            last_reopen_ms: None,
             voice_key_held: false,
         };
         let mut key_pkt = [0u8; 20];
@@ -2324,11 +2413,15 @@ mod round1_voice_toggle_tests {
         assert_eq!(pcm, 640);
         assert_eq!(drops, 0);
 
-        // 20.8 s firmware stream cap (`82 03 00` while 0x3E is still held): reopens AND keeps lenient_tail!
+        // 20.8 s firmware stream cap (`82 03 00` while 0x3E is still held): deferred reopen confirms
+        // after grace window AND keeps lenient_tail!
         key_pkt[2] = 0x00;
-        let reopen = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        let deferred = s.feed(FIBER0D_VOICE_KEY_REPORT, &key_pkt);
+        assert!(deferred.commands.is_empty());
+        assert!(s.reopen_pending);
+        let reopen = s.confirm_reopen(20_920);
         assert_eq!(reopen.commands, vec![vec![0x00], vec![0x01]]);
-        assert!(s.active && !s.ending);
+        assert!(s.active && !s.ending && !s.reopen_pending);
         let mut pcm2 = 0usize;
         for frag in [f0, f1, f2] {
             pcm2 += s.feed(FIBER0D_VOICE_FRAME_REPORT, &frag).pcm_16k.len();
@@ -2346,6 +2439,76 @@ mod round1_voice_toggle_tests {
         let _ = s.set_use_remote_mic(false);
         let pc_down = s.feed(1, &[0, 0, 0x3E, 0, 0, 0, 0, 0]);
         assert_eq!(pc_down.keys, vec![("hid:7:62".to_string(), true)]);
+    }
+
+    /// Issue #32 (`XFRD0N_M_R01_688_36475`): 224-byte wide Report Map (`11ca1f4c…`) where `0xF8`
+    /// voice-key notifications are 8 bytes (`82 03 01/00 00 00 00 00 00`) instead of 20 bytes,
+    /// `0xFC` audio frames are standard 3x20-byte G.722.1 packets, and `0xF8` release can arrive
+    /// within the same millisecond as `hid:7:62` (`0x3E`) key-up.
+    #[test]
+    fn fiber0d_issue32_8byte_f8_and_early_f8_release_race() {
+        let map = cmzdb30_wide_report_map();
+        let firmware = "XFRD0N_M_R01_688_36475";
+        let mut s = Fiber0dSession::new(firmware, &map, true).expect("Issue #32 map accepted");
+        assert!(s.lenient_tail);
+
+        let f8_down = [0x82, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let f8_up = [0x82, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(Fiber0dSession::voice_key(FIBER0D_VOICE_KEY_REPORT, &f8_down), Some(true));
+        assert_eq!(Fiber0dSession::voice_key(FIBER0D_VOICE_KEY_REPORT, &f8_up), Some(false));
+        assert_eq!(Fiber0dSession::voice_key(FIBER0D_VOICE_KEY_REPORT, &[0x82, 0x03]), None);
+
+        // Press 8-byte 0xF8 -> starts take and emits [0x01].
+        let opened = s.feed(FIBER0D_VOICE_KEY_REPORT, &f8_down);
+        assert_eq!(opened.voice, Some(true));
+        assert_eq!(opened.commands, vec![vec![0x01]]);
+
+        // Keyboard report reports 0x3E (`hid:7:62`) down.
+        let kb_down = s.feed(1, &[0x00, 0x00, 0x3E, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert!(kb_down.keys.is_empty());
+
+        // Real captured 3x20-byte 0xFC frame from Issue #32 (`seq=0x028B`).
+        let packets: [[u8; 20]; 3] = [
+            [
+                0x8B, 0x02, 0x00, 0x00, 0xCA, 0xED, 0xE6, 0x04, 0x45, 0x1B, 0xC2, 0x90, 0x3C, 0x0F,
+                0xDD, 0xE3, 0xA4, 0xAC, 0xDA, 0xAE,
+            ],
+            [
+                0x8B, 0x02, 0x01, 0x00, 0x0E, 0x41, 0x10, 0xD6, 0xFD, 0xAC, 0x92, 0x6E, 0xD1, 0xF2,
+                0x6D, 0xC4, 0xA6, 0x53, 0x0C, 0x57,
+            ],
+            [
+                0x8B, 0x02, 0x02, 0x00, 0xBF, 0x69, 0x9C, 0x07, 0xC0, 0xFA, 0xE9, 0x7B, 0x1D, 0x00,
+                0x8C, 0x02, 0x00, 0x00, 0x00, 0x00,
+            ],
+        ];
+        let mut pcm = 0usize;
+        let mut drops = 0u32;
+        for pkt in packets {
+            let ev = s.feed(FIBER0D_VOICE_FRAME_REPORT, &pkt);
+            pcm += ev.pcm_16k.len();
+            drops += ev.dropped_frames;
+        }
+        assert_eq!(pcm, 640);
+        assert_eq!(drops, 0);
+
+        // Release race: 8-byte 0xF8 up arrives 1 ms BEFORE keyboard key-up. Must NOT emit [0x00, 0x01].
+        let early_up = s.feed(FIBER0D_VOICE_KEY_REPORT, &f8_up);
+        assert!(early_up.commands.is_empty());
+        assert!(s.reopen_pending);
+
+        // 1 ms later, keyboard key-up arrives -> cancels pending reopen and emits single [0x00].
+        let kb_up = s.feed(1, &[0; 8]);
+        assert_eq!(kb_up.commands, vec![vec![0x00]]);
+        assert!(!s.reopen_pending && s.ending);
+        assert_eq!(s.finish_voice().voice, Some(false));
+
+        // Reverse release order: keyboard key-up arrives first, then 8-byte 0xF8 up is a no-op.
+        assert_eq!(s.feed(FIBER0D_VOICE_KEY_REPORT, &f8_down).commands, vec![vec![0x01]]);
+        assert!(s.feed(1, &[0x00, 0x00, 0x3E, 0x00, 0x00, 0x00, 0x00, 0x00]).keys.is_empty());
+        assert_eq!(s.feed(1, &[0; 8]).commands, vec![vec![0x00]]);
+        assert!(s.feed(FIBER0D_VOICE_KEY_REPORT, &f8_up).commands.is_empty());
+        assert_eq!(s.finish_voice().voice, Some(false));
     }
 
     #[test]

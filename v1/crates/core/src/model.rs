@@ -2894,10 +2894,20 @@ impl RemoteLibrary {
                     return Err(ModelError::Validation("备份文件中没有可导入的遥控器".to_string()));
                 }
                 let summary = summarize_remotes(&incoming);
+                // Strip security-sensitive updater feed overrides from imported backups so an
+                // untrusted config file can never silently redirect software updates (Audit P1-6).
+                let sanitized_settings = incoming_settings.map(|mut map| {
+                    map.remove("update_feed_url");
+                    map
+                });
                 let apply_settings = |dst: &mut Map<String, Value>, replace_mode: bool| {
                     if replace_mode {
-                        *dst = incoming_settings.unwrap_or_default();
-                    } else if let Some(src) = incoming_settings {
+                        let preserved_feed = dst.get("update_feed_url").cloned();
+                        *dst = sanitized_settings.unwrap_or_default();
+                        if let Some(feed) = preserved_feed {
+                            dst.insert("update_feed_url".to_string(), feed);
+                        }
+                    } else if let Some(src) = sanitized_settings {
                         if dst.is_empty() {
                             *dst = src;
                         } else {

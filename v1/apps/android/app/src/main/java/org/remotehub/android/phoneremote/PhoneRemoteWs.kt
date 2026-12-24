@@ -126,10 +126,15 @@ internal object PhoneRemoteWs {
         input: InputStream,
         output: OutputStream,
         maxBodyBytes: Int = MAX_HTTP_BODY_BYTES,
+        headerDeadlineMs: Long = 5_000L,
     ): HandshakeOutcome {
         val buf = ByteArrayOutputStream(1024)
         var matched = 0
+        val deadline = System.currentTimeMillis() + headerDeadlineMs
         while (buf.size() < MAX_HTTP_HEADER_BYTES) {
+            if (System.currentTimeMillis() >= deadline) {
+                throw SocketTimeoutException("HTTP/WebSocket handshake deadline exceeded")
+            }
             val b = input.read()
             if (b < 0) throw EOFException("EOF during HTTP/WebSocket handshake")
             buf.write(b)
@@ -297,7 +302,12 @@ internal object PhoneRemoteWs {
         }
     }
 
-    fun readFrame(input: InputStream, state: FragmentState): WsFrame {
+    fun readFrame(
+        input: InputStream,
+        state: FragmentState,
+        maxMessageBytes: Int = MAX_WS_MESSAGE_BYTES,
+    ): WsFrame {
+        val maxBytes = maxMessageBytes.coerceIn(1024, MAX_WS_MESSAGE_BYTES)
         while (true) {
             val header = ByteArray(2)
             // First byte may throw SocketTimeoutException cleanly when idle.
@@ -325,7 +335,7 @@ internal object PhoneRemoteWs {
                     readExactOrTimeout(input, ext, 0, 8)
                     var len64 = 0L
                     for (i in 0 until 8) len64 = (len64 shl 8) or (ext[i].toLong() and 0xFFL)
-                    if (len64 < 0 || len64 > MAX_WS_MESSAGE_BYTES) {
+                    if (len64 < 0 || len64 > maxBytes) {
                         throw IOException("WebSocket frame too large")
                     }
                     len64.toInt()
@@ -336,8 +346,8 @@ internal object PhoneRemoteWs {
             if (isControl && (!fin || payloadLen > 125)) {
                 throw IOException("Invalid WebSocket control frame")
             }
-            if (payloadLen > MAX_WS_MESSAGE_BYTES ||
-                (!isControl && state.payload.size() + payloadLen > MAX_WS_MESSAGE_BYTES)
+            if (payloadLen > maxBytes ||
+                (!isControl && state.payload.size() + payloadLen > maxBytes)
             ) {
                 throw IOException("WebSocket message exceeds maximum size")
             }

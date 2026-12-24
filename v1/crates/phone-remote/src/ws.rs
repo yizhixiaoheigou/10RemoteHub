@@ -151,12 +151,36 @@ pub fn compute_accept_key(sec_websocket_key: &str) -> String {
     base64_encode(&sha1(combined.as_bytes()))
 }
 
-/// Complete an RFC 6455 server-side HTTP Upgrade handshake on `stream`.
+const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Complete an RFC 6455 server-side HTTP Upgrade handshake on `stream` within a strict total
+/// wall-clock deadline (Audit P1-7: blocks slow-loris trickle attacks from holding handler slots).
 pub fn accept_websocket(stream: &mut TcpStream) -> io::Result<()> {
+    accept_websocket_with_deadline(stream, HANDSHAKE_DEADLINE)
+}
+
+pub fn accept_websocket_with_deadline(
+    stream: &mut TcpStream,
+    total_timeout: std::time::Duration,
+) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + total_timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     while buf.len() < MAX_HTTP_HEADER_BYTES {
-        let n = stream.read(&mut byte)?;
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WebSocket handshake deadline exceeded",
+            ));
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let _ = stream.set_read_timeout(Some(rem.max(std::time::Duration::from_millis(10))));
+        let n = match stream.read(&mut byte) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -271,6 +295,17 @@ pub fn read_ws_frame_with_state<R: Read>(
     reader: &mut R,
     state: &mut WsFragmentState,
 ) -> io::Result<WsFrame> {
+    read_ws_frame_with_limit(reader, state, MAX_WS_MESSAGE_BYTES)
+}
+
+/// Same as [`read_ws_frame_with_state`] with an explicit per-message byte cap (used to enforce a
+/// tighter limit prior to authentication).
+pub fn read_ws_frame_with_limit<R: Read>(
+    reader: &mut R,
+    state: &mut WsFragmentState,
+    max_message_bytes: usize,
+) -> io::Result<WsFrame> {
+    let max_bytes = max_message_bytes.min(MAX_WS_MESSAGE_BYTES);
     loop {
         let mut header = [0u8; 2];
         // Wait for the first byte (may time out cleanly if idle); once started, finish the frame.
@@ -298,7 +333,7 @@ pub fn read_ws_frame_with_state<R: Read>(
                 let mut ext = [0u8; 8];
                 read_exact_or_timeout(reader, &mut ext)?;
                 let len64 = u64::from_be_bytes(ext);
-                if len64 > MAX_WS_MESSAGE_BYTES as u64 {
+                if len64 > max_bytes as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "WebSocket frame too large",
@@ -313,6 +348,12 @@ pub fn read_ws_frame_with_state<R: Read>(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid WebSocket control frame",
+            ));
+        }
+        if payload_len > max_bytes || (!is_control && state.payload.len() + payload_len > max_bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket message exceeds maximum size",
             ));
         }
 
@@ -540,5 +581,34 @@ mod tests {
             read_ws_frame_with_state(&mut cursor, &mut state).unwrap(),
             WsFrame::Text("{\"v\":2,\"type\":\"ping\"}".to_string())
         );
+    }
+
+    #[test]
+    fn handshake_enforces_total_wall_clock_deadline_against_trickle_client() {
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            for &b in b"GET / HTTP/1.1\r\nHost: x\r\n" {
+                if s.write_all(&[b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let (mut srv, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let res = accept_websocket_with_deadline(&mut srv, Duration::from_millis(250));
+        let elapsed = started.elapsed();
+        assert!(res.is_err(), "trickle handshake must fail once total deadline expires");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trickle handshake took too long: {elapsed:?}"
+        );
+        drop(srv);
+        let _ = client.join();
     }
 }

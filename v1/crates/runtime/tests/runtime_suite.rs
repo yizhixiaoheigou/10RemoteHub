@@ -4576,3 +4576,95 @@ fn signal_recording_lists_events_and_outcomes() {
     assert!(engine.signal_recording_progress(1_400).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn opening_overlay_during_active_voice_does_not_swallow_voice_key_release() {
+    let dir = std::env::temp_dir().join(format!("remotehub-voice-overlay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let platform = MockPlatform::default();
+    *platform.virtual_mic_ready.lock().unwrap() = true;
+    let mut engine = RuntimeEngine::new(dir.clone(), None);
+    let mut lib = sample_library();
+    let buttons = &mut lib.remotes[0].profiles[0].buttons;
+    buttons.iter_mut().find(|b| b.role == "voice").unwrap().trigger = "hid:7:62".into();
+    buttons.push(Button {
+        id: "b-cheat".into(),
+        name: "速查页".into(),
+        trigger: "hid:12:66".into(),
+        extra_triggers: Vec::new(),
+        role: String::new(),
+        rect: [0.1, 0.1, 0.1, 0.1],
+        action: Action::CheatSheet,
+        double_action: Action::None,
+        long_action: Action::None,
+        raw_packet: None,
+    });
+    engine.set_library(lib, &platform).unwrap();
+    engine.handle_source_event_from(
+        Some("usb:0416:0602"),
+        SourceEvent::StatusChanged(SourceStatus {
+            source_id: "usb:0416:0602".into(),
+            transport: TransportKind::UsbDirect,
+            keys: ChannelHealth::Ready,
+            voice: ChannelHealth::Ready,
+            exclusive_keys: true,
+        }),
+        1,
+        &platform,
+    );
+
+    // 1. Hold voice key down -> voice starts.
+    let (cmd, _) = engine.handle_source_event_from(
+        Some("usb:0416:0602"),
+        SourceEvent::Key {
+            trigger: "hid:7:62".into(),
+            down: true,
+            raw_packet: None,
+        },
+        100,
+        &platform,
+    );
+    assert_eq!(cmd, Some(true));
+    engine.handle_source_event_from(Some("usb:0416:0602"), SourceEvent::VoiceStart, 120, &platform);
+    assert!(engine.voice_busy());
+
+    // 2. While speaking, open CheatSheet overlay via another remote key.
+    let (_, notes) = engine.handle_source_event_from(
+        Some("usb:0416:0602"),
+        SourceEvent::Key {
+            trigger: "hid:12:66".into(),
+            down: true,
+            raw_packet: None,
+        },
+        200,
+        &platform,
+    );
+    let _ = engine.handle_source_event_from(
+        Some("usb:0416:0602"),
+        SourceEvent::Key {
+            trigger: "hid:12:66".into(),
+            down: false,
+            raw_packet: None,
+        },
+        240,
+        &platform,
+    );
+    assert!(
+        notes.iter().any(|n| matches!(n, UiNotification::HudChanged(HudSnapshot::CheatSheet { .. }))),
+        "overlay should open while holding voice key: {notes:?}"
+    );
+
+    // 3. Releasing the voice key MUST still reach voice stop rather than being swallowed by overlay!
+    let (stop_cmd, _) = engine.handle_source_event_from(
+        Some("usb:0416:0602"),
+        SourceEvent::Key {
+            trigger: "hid:7:62".into(),
+            down: false,
+            raw_packet: None,
+        },
+        500,
+        &platform,
+    );
+    assert_eq!(stop_cmd, Some(false), "voice key release must not be swallowed by active overlay");
+    let _ = std::fs::remove_dir_all(&dir);
+}

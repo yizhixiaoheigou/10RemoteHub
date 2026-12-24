@@ -65,6 +65,7 @@ import {
   saveLibrary,
   setAutostart,
   setOnboardingCompleted,
+  dismissMacRegrantPrompt,
   setReleaseWebviewOnClose,
   setUiLocale,
   setUpdateSettings,
@@ -325,6 +326,7 @@ export default function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingInitialStep, setOnboardingInitialStep] = useState(0);
   const [onboardingMacPermissionOnly, setOnboardingMacPermissionOnly] = useState(false);
+  const [installedVersion, setInstalledVersion] = useState<string | null>(null);
   const [lastPressedKey, setLastPressedKey] = useState<VerifiedKeySignal | null>(null);
   const pressedSeqRef = useRef(0);
   const onboardingEvaluatedRef = useRef(false);
@@ -707,17 +709,37 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [tab, isMac, permissions]);
 
-  // Auto-open guided onboarding on first launch, or a focused macOS permission re-grant dialog
-  // when an already-onboarded Mac user loses Accessibility / Input Monitoring (e.g. after v1.1.4 signing upgrade).
   useEffect(() => {
-    if (!library || !permissions || (isWin && !status) || configLoadError || onboardingEvaluatedRef.current) return;
+    void appVersion()
+      .then((v) => setInstalledVersion(v || ""))
+      .catch(() => setInstalledVersion(""));
+  }, []);
+
+  // Auto-open guided onboarding on first launch, or a focused macOS permission re-grant dialog
+  // when an already-onboarded Mac user loses Accessibility / Input Monitoring.
+  useEffect(() => {
+    if (
+      !library ||
+      !permissions ||
+      (isWin && !status) ||
+      installedVersion === null ||
+      configLoadError ||
+      onboardingEvaluatedRef.current
+    ) {
+      return;
+    }
     onboardingEvaluatedRef.current = true;
     const activeRem =
       library.remotes.find((r) => r.id === library.active) ?? library.remotes[0] ?? null;
+    const dismissedVer = library.settings?.mac_regrant_dismissed_version;
+    const macRegrantDismissed = Boolean(
+      installedVersion && typeof dismissedVer === "string" && dismissedVer === installedVersion
+    );
     const decision = evaluateStartupOnboarding({
       isMac,
       isWin,
       onboardingCompleted: library.settings?.onboarding_completed === true,
+      macRegrantDismissed,
       permissions,
       status,
       receiver: receiverState,
@@ -731,7 +753,7 @@ export default function App() {
     } else if (decision.markCompleted) {
       void setOnboardingCompleted(true);
     }
-  }, [library, permissions, status, receiverState, configLoadError, isMac, isWin]);
+  }, [library, permissions, status, receiverState, installedVersion, configLoadError, isMac, isWin]);
 
   const visibleNavTabs = useMemo(
     () => NAV_TABS.filter((t) => t.id !== "phone" || Boolean(phoneOverview?.enabled) || tab === "phone"),
@@ -2003,8 +2025,17 @@ export default function App() {
 
   const closeOnboarding = useCallback(
     (targetTab?: NavTabId, markCompleted = true) => {
+      const dismissingMacRegrant =
+        !markCompleted &&
+        onboardingMacPermissionOnly &&
+        isMac &&
+        Boolean(permissions) &&
+        (!permissions?.accessibility_granted || !permissions?.input_monitoring_granted);
       setOnboardingOpen(false);
       setOnboardingMacPermissionOnly(false);
+      if (dismissingMacRegrant) {
+        void dismissMacRegrantPrompt();
+      }
       // Only persist completion when EVERY platform prerequisite is genuinely satisfied (R5-22).
       if (markCompleted && pendingSetup.complete && !configLoadError) {
         void setOnboardingCompleted(true);
@@ -2013,7 +2044,7 @@ export default function App() {
         setTab(targetTab);
       }
     },
-    [configLoadError, pendingSetup.complete]
+    [configLoadError, isMac, onboardingMacPermissionOnly, pendingSetup.complete, permissions]
   );
 
   // Only dedicated 0416 2.4G receivers use Windows WinUSB takeover; NEVER list standard USB HID /

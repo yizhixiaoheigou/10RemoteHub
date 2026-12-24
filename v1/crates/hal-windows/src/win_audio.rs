@@ -935,6 +935,7 @@ mod native {
             output_device: Option<&str>,
             record: Option<std::path::PathBuf>,
             guard: Option<TakeGuard>,
+            store: &crate::vmic_state::StateStore,
         ) -> Result<Self, (String, Option<PendingAudioRestore>)> {
             let render_id = find_target_render_endpoint(output_device).ok_or_else(|| {
                 let msg = if let Some(wanted) =
@@ -967,6 +968,18 @@ mod native {
                 let (to_switch, already) =
                     plan_safe_capture_switch(&current_roles, &ep).map_err(|e| (e, None))?;
                 already_on_target = already;
+                // Audit P2-12: persist planned original default endpoints BEFORE mutating OS roles
+                // so a crash/SIGKILL mid-switch still restores the user's mic on next startup.
+                if !to_switch.is_empty() {
+                    store.update(|s| {
+                        s.capture_target = Some(ep.clone());
+                        for pair in &to_switch {
+                            if !s.capture_roles.contains(pair) {
+                                s.capture_roles.push(pair.clone());
+                            }
+                        }
+                    });
+                }
                 for (role, prev) in to_switch {
                     if let Err(err) = set_default_endpoint(&ep, role) {
                         let (rem, failed_rb) =
@@ -1021,6 +1034,7 @@ mod native {
             vendor: u16,
             product: u16,
             switch_default_input: bool,
+            store: &crate::vmic_state::StateStore,
         ) -> Result<Self, (String, Option<PendingAudioRestore>)> {
             let ep = find_usb_audio_capture_endpoint_for_vid_pid(vendor, product).ok_or_else(|| {
                 (
@@ -1041,6 +1055,17 @@ mod native {
                 let (to_switch, already) =
                     plan_safe_capture_switch(&current_roles, &ep).map_err(|e| (e, None))?;
                 already_on_target = already;
+                // Audit P2-12: persist planned original default endpoints BEFORE mutating OS roles.
+                if !to_switch.is_empty() {
+                    store.update(|s| {
+                        s.capture_target = Some(ep.clone());
+                        for pair in &to_switch {
+                            if !s.capture_roles.contains(pair) {
+                                s.capture_roles.push(pair.clone());
+                            }
+                        }
+                    });
+                }
                 for (role, prev) in to_switch {
                     if let Err(err) = set_default_endpoint(&ep, role) {
                         let (rem, failed_rb) =
@@ -1327,7 +1352,7 @@ impl WinAudioBridge {
                 }
             }
             let effective_switch = switch_default_input && pending.is_none();
-            match native::LiveWinAudio::start_usb_mic(vendor, product, effective_switch) {
+            match native::LiveWinAudio::start_usb_mic(vendor, product, effective_switch, &self.store) {
                 Ok(stream) => {
                     self.persist_capture(Some(&stream), pending.as_ref());
                     *guard = Some(stream);
@@ -1424,7 +1449,7 @@ impl WinAudioBridge {
                 // Other apps are held off the standard virtual mic only, never a device the user picked.
                 hold_others: output_device.is_none_or(|d| d.trim().is_empty()),
             };
-            match native::LiveWinAudio::start(gain_db, effective_switch, output_device, record, Some(take_guard)) {
+            match native::LiveWinAudio::start(gain_db, effective_switch, output_device, record, Some(take_guard), &self.store) {
                 Ok(stream) => {
                     self.persist_capture(Some(&stream), pending.as_ref());
                     *guard = Some(stream);

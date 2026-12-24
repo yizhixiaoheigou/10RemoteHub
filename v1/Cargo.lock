@@ -445,7 +445,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "remotehub-ble-hci-direct"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "getrandom 0.4.3",
  "nusb",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "remotehub-cli"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "clap",
  "remotehub-core",
@@ -468,25 +468,25 @@ dependencies = [
 
 [[package]]
 name = "remotehub-codec-adpcm"
-version = "1.1.4"
+version = "1.1.5"
 
 [[package]]
 name = "remotehub-codec-g7221"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "remotehub-codec-msbc"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "remotehub-core"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "remotehub-codec-adpcm",
  "remotehub-codec-g7221",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "remotehub-ffi"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "remotehub-core",
  "serde",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "remotehub-hal-linux"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "libc",
  "remotehub-core",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "remotehub-hal-macos"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "remotehub-codec-g7221",
  "remotehub-core",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "remotehub-hal-windows"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "remotehub-ble-hci-direct",
  "remotehub-core",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "remotehub-phone-remote"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "getrandom 0.2.17",
  "log",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "remotehub-runtime"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "nusb",
  "remotehub-core",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "remotehub-win-driver-service"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "clap",
  "remotehub-hal-windows",

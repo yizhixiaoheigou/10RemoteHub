@@ -11,7 +11,7 @@
 set -euo pipefail
 export COPYFILE_DISABLE=1
 
-PKG_VERSION="1.1.4"
+PKG_VERSION="1.1.5"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 V1_DIR="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 REPO_ROOT="$(cd "${V1_DIR}/.." && pwd)"
@@ -272,7 +272,10 @@ driver_fingerprint() {
   { shasum -a 256 < "$t"; shasum -a 256 < "$1/Contents/Info.plist"; } 2>/dev/null
   rm -f "$t"
 }
-driver_fingerprint "$DRIVER" > /private/tmp/.remotehub-audio-before 2>/dev/null || echo unknown > /private/tmp/.remotehub-audio-before
+STATE_DIR="/var/db/10RemoteHub"
+install -d -m 0700 -o root -g wheel "$STATE_DIR"
+rm -f "$STATE_DIR/audio-before"
+(umask 077 && { driver_fingerprint "$DRIVER" > "$STATE_DIR/audio-before" 2>/dev/null || echo unknown > "$STATE_DIR/audio-before"; })
 exit 0
 EOF
 chmod +x "${WORK_DIR}/scripts/preinstall"
@@ -308,9 +311,11 @@ driver_fingerprint() {
   { shasum -a 256 < "$t"; shasum -a 256 < "$1/Contents/Info.plist"; } 2>/dev/null
   rm -f "$t"
 }
+STATE_DIR="/var/db/10RemoteHub"
 AFTER="$(driver_fingerprint "$DRIVER" 2>/dev/null || echo unknown)"
-BEFORE="$(cat /private/tmp/.remotehub-audio-before 2>/dev/null || echo unknown)"
-rm -f /private/tmp/.remotehub-audio-before
+BEFORE="$(cat "$STATE_DIR/audio-before" 2>/dev/null || echo unknown)"
+rm -f "$STATE_DIR/audio-before" /private/tmp/.remotehub-audio-before
+rmdir "$STATE_DIR" 2>/dev/null || true
 # Issue #33: also reload coreaudiod when RemoteHubAudio.driver is unchanged on disk yet
 # "10RemoteHub Microphone" failed to register in CoreAudio (e.g. macOS 15 cold-boot AMFI race).
 MIC_REGISTERED=0
@@ -328,9 +333,26 @@ find "${WORK_DIR}/root" -name '._*' -delete
 xattr -cr "${WORK_DIR}/root" 2>/dev/null || true
 export COPYFILE_DISABLE=1
 
+# Audit P2-2: mark bundled components non-relocatable so macOS Installer always updates
+# /Applications/10RemoteHub.app and never silently installs into a stale Downloads/build copy.
+COMPONENT_PLIST="${WORK_DIR}/components.plist"
+pkgbuild --analyze --root "${WORK_DIR}/root" "${COMPONENT_PLIST}" >/dev/null
+python3 - "${COMPONENT_PLIST}" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    items = plistlib.load(f)
+for item in items:
+    if isinstance(item, dict):
+        item["BundleIsRelocatable"] = False
+with open(p, "wb") as f:
+    plistlib.dump(items, f)
+PY
+
 PKG_OUT="${OUT_DIR}/10RemoteHub-${PKG_VERSION}-macos-${PKG_ARCH}-Setup.pkg"
 PKGBUILD_ARGS=(
   --root "${WORK_DIR}/root"
+  --component-plist "${COMPONENT_PLIST}"
   --scripts "${WORK_DIR}/scripts"
   --identifier "org.remotehub.desktop.setup"
   --version "${PKG_VERSION}"

@@ -381,6 +381,7 @@ int main(int argc, char **argv) {
                     if (rc != LIBUSB_ERROR_NO_DEVICE && rc != LIBUSB_ERROR_OTHER) {
                         trace("read_retry_deferred", phase, rc);
                         r->retry_after = clock_now() + 0.2;
+                        r->completed = 1;
                         rc = 0;
                         continue;
                     }

@@ -440,6 +440,7 @@ class RemoteSessionController(
                     )
                 }
             },
+            onDetached = { handleUsbHardwareDetached() },
         )
     }
     private val usbPermissionAction = "org.remotehub.android.USB_OTG_PERMISSION"
@@ -460,7 +461,46 @@ class RemoteSessionController(
             }
         }
     }
+    // Audit P1-8: react immediately to system USB detach broadcasts instead of spinning bulkTransfer.
+    private val usbDetachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != UsbManager.ACTION_USB_DEVICE_DETACHED) return
+            val dev: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+            val attachedId = usbBridge?.attachedDeviceId()
+            if (dev != null && (attachedId == dev.deviceId || UsbOtgBridge.isUsb0416Receiver(dev.vendorId, dev.productId))) {
+                usbBridge?.detach()
+                handleUsbHardwareDetached()
+            }
+        }
+    }
     private var usbReceiverRegistered = false
+    private var usbDetachReceiverRegistered = false
+
+    private fun handleUsbHardwareDetached() {
+        synchronized(gestureLock) {
+            pendingSingleJobs.values.forEach { it.cancel() }
+            pendingSingleJobs.clear()
+            pendingLongJobs.values.forEach { it.cancel() }
+            pendingLongJobs.clear()
+            longPressFired.clear()
+            doubleTapFired.clear()
+            awaitingSecondTap.clear()
+            holdReleaseSwallowUp.clear()
+            activeToggleHoldBindingId = null
+        }
+        cancelVoiceWatchdog()
+        _uiState.update {
+            it.copy(
+                usbConnected = false,
+                statusMessage = "USB 遥控器接收器已拔出，重新插入后可恢复连接。",
+            )
+        }
+    }
     private val voiceCapture = VoiceCaptureBuffer()
     private val voiceTimerLock = Any()
     private var voiceWatchdogJob: Job? = null
@@ -677,6 +717,16 @@ class RemoteSessionController(
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
             usbReceiverRegistered = true
+        }
+        runCatching {
+            val detachFilter = IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            ContextCompat.registerReceiver(
+                context.applicationContext,
+                usbDetachReceiver,
+                detachFilter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            usbDetachReceiverRegistered = true
         }
     }
 
@@ -2692,51 +2742,58 @@ class RemoteSessionController(
 
     fun setPhoneRemoteEnabled(enabled: Boolean) {
         runCatching { phoneRemoteHost.setAutoStartEnabled(enabled) }
-        if (enabled) {
-            RemoteKeepAliveService.start(context.applicationContext)
-            val res = phoneRemoteServer.start()
-            val st = phoneRemoteServer.status()
-            _uiState.update {
-                it.copy(
-                    phoneRemoteStatus = st,
-                    statusMessage = if (res.isSuccess) {
-                        if (st.hostIp.isNotBlank()) "手机扫码遥控已开启（${st.hostIp}:${st.port}）"
-                        else "手机扫码遥控已开启，请确认本机已连上 Wi-Fi 或有线网。"
-                    } else {
-                        "启动手机扫码遥控失败：${res.exceptionOrNull()?.message ?: "端口被占用"}"
-                    },
-                )
-            }
-        } else {
-            phoneRemoteServer.stop()
-            val st = phoneRemoteServer.status()
-            _uiState.update {
-                it.copy(
-                    phoneRemoteStatus = st,
-                    statusMessage = "已关闭手机扫码遥控。",
-                )
+        // Audit P1-9: perform socket bind/close/join off the Android main thread to eliminate ANRs.
+        scope.launch(Dispatchers.IO) {
+            if (enabled) {
+                runCatching { RemoteKeepAliveService.start(context.applicationContext) }
+                val res = phoneRemoteServer.start()
+                val st = phoneRemoteServer.status()
+                _uiState.update {
+                    it.copy(
+                        phoneRemoteStatus = st,
+                        statusMessage = if (res.isSuccess) {
+                            if (st.hostIp.isNotBlank()) "手机扫码遥控已开启（${st.hostIp}:${st.port}）"
+                            else "手机扫码遥控已开启，请确认本机已连上 Wi-Fi 或有线网。"
+                        } else {
+                            "启动手机扫码遥控失败：${res.exceptionOrNull()?.message ?: "端口被占用"}"
+                        },
+                    )
+                }
+            } else {
+                phoneRemoteServer.stop()
+                val st = phoneRemoteServer.status()
+                _uiState.update {
+                    it.copy(
+                        phoneRemoteStatus = st,
+                        statusMessage = "已关闭手机扫码遥控。",
+                    )
+                }
             }
         }
     }
 
     fun regeneratePhoneRemoteToken() {
-        val next = phoneRemoteServer.regenerateToken()
-        runCatching { phoneRemoteHost.persistToken(next) }
-        _uiState.update {
-            it.copy(
-                phoneRemoteStatus = phoneRemoteServer.status(),
-                statusMessage = "已刷新配对码，原连接已断开，请重新扫码。",
-            )
+        scope.launch(Dispatchers.IO) {
+            val next = phoneRemoteServer.regenerateToken()
+            runCatching { phoneRemoteHost.persistToken(next) }
+            _uiState.update {
+                it.copy(
+                    phoneRemoteStatus = phoneRemoteServer.status(),
+                    statusMessage = "已刷新配对码，原连接已断开，请重新扫码。",
+                )
+            }
         }
     }
 
     fun disconnectAllPhoneRemoteClients() {
-        phoneRemoteServer.disconnectAll()
-        _uiState.update {
-            it.copy(
-                phoneRemoteStatus = phoneRemoteServer.status(),
-                statusMessage = "已断开所有已连接的手机小程序。",
-            )
+        scope.launch(Dispatchers.IO) {
+            phoneRemoteServer.disconnectAll()
+            _uiState.update {
+                it.copy(
+                    phoneRemoteStatus = phoneRemoteServer.status(),
+                    statusMessage = "已断开所有已连接的手机小程序。",
+                )
+            }
         }
     }
 
@@ -3473,6 +3530,10 @@ class RemoteSessionController(
         if (usbReceiverRegistered) {
             runCatching { context.applicationContext.unregisterReceiver(usbPermissionReceiver) }
             usbReceiverRegistered = false
+        }
+        if (usbDetachReceiverRegistered) {
+            runCatching { context.applicationContext.unregisterReceiver(usbDetachReceiver) }
+            usbDetachReceiverRegistered = false
         }
         scope.cancel()
     }

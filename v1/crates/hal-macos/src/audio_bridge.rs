@@ -6,7 +6,35 @@
 
 #[cfg(not(target_os = "macos"))]
 use crate::helper_ipc::virtual_mic_plugin_installed;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+const MAC_AUDIO_RECOVERY_FILE: &str = "mac-audio-recovery.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MacAudioRecovery {
+    pub switched_to_uid: String,
+    pub original_uid: String,
+}
+
+fn persist_recovery_record(dir: &Path, rec: &MacAudioRecovery) {
+    if let Ok(bytes) = serde_json::to_vec(rec) {
+        let _ = remotehub_core::model::atomic_write_with_mode(
+            &dir.join(MAC_AUDIO_RECOVERY_FILE),
+            &bytes,
+            Some(0o600),
+        );
+    }
+}
+
+fn load_recovery_record(dir: &Path) -> Option<MacAudioRecovery> {
+    let raw = std::fs::read(dir.join(MAC_AUDIO_RECOVERY_FILE)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn clear_recovery_record(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(MAC_AUDIO_RECOVERY_FILE));
+}
 
 pub const FEED_DEVICE_NAME: &str = "10RemoteHub Audio Feed";
 pub const MIC_DEVICE_NAME: &str = "10RemoteHub Microphone";
@@ -268,6 +296,38 @@ mod native {
         ids
     }
 
+    pub fn device_uid(dev: AudioDeviceID) -> Option<String> {
+        device_cfstring_prop(dev, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)
+    }
+
+    pub fn find_device_by_uid(target_uid: &str) -> Option<AudioDeviceID> {
+        list_devices().into_iter().find(|&dev| {
+            device_cfstring_prop(dev, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)
+                .as_deref()
+                == Some(target_uid)
+        })
+    }
+
+    /// Audit P1-10: recover the user's original default input device if a previous session crashed
+    /// (SIGKILL / power loss) while the default input was temporarily switched.
+    pub fn recover_default_input_from_disk(dir: &Path) {
+        let Some(rec) = load_recovery_record(dir) else {
+            return;
+        };
+        let Some(cur_uid) = get_default_input().and_then(device_uid) else {
+            return;
+        };
+        if cur_uid != rec.switched_to_uid {
+            clear_recovery_record(dir);
+            return;
+        }
+        if let Some(orig_id) = find_device_by_uid(&rec.original_uid) {
+            if set_default_input(orig_id) {
+                clear_recovery_record(dir);
+            }
+        }
+    }
+
     pub fn find_virtual_mic_device() -> Option<(AudioDeviceID, String)> {
         let devices = list_devices();
         // 1. Exact CoreAudio Device UID exposed by RemoteHubAudio.driver (most reliable)
@@ -512,6 +572,7 @@ mod native {
         raw_ring_ptr: *const RingState,
         mic_id: AudioDeviceID,
         previous_input: Option<AudioDeviceID>,
+        state_dir: Option<PathBuf>,
         gain_db: f32,
         /// Total delay (ms) from `LiveStream::start` entry until the OS default-input switch has
         /// settled for `MAC_POST_SWITCH_TRIGGER_DELAY_MS` (compensates for cold CoreAudio setup).
@@ -525,6 +586,7 @@ mod native {
             gain_db: f32,
             switch_default_input: bool,
             output_device: Option<&str>,
+            state_dir: Option<PathBuf>,
         ) -> Result<Self, (String, Option<(AudioDeviceID, AudioDeviceID)>)> {
             let start_t = std::time::Instant::now();
             let (mic_id, feed_uid) = find_target_output_device(output_device).ok_or_else(|| {
@@ -547,7 +609,23 @@ mod native {
                     )
                 })?;
                 if prev != mic_id {
+                    // Audit P1-10: persist original default input UID BEFORE mutating CoreAudio
+                    // so a crash/SIGKILL during speech is cleanly restored on next startup.
+                    if let (Some(dir), Some(orig_uid), Some(to_uid)) =
+                        (state_dir.as_deref(), device_uid(prev), device_uid(mic_id))
+                    {
+                        persist_recovery_record(
+                            dir,
+                            &MacAudioRecovery {
+                                switched_to_uid: to_uid,
+                                original_uid: orig_uid,
+                            },
+                        );
+                    }
                     if !set_default_input(mic_id) {
+                        if let Some(dir) = state_dir.as_deref() {
+                            clear_recovery_record(dir);
+                        }
                         return Err(("无法切换系统默认输入设备到虚拟麦克风。".to_string(), None));
                     }
                     let switch_overhead_ms = (start_t.elapsed().as_millis() as u64).min(500);
@@ -573,8 +651,15 @@ mod native {
                                         Some((mic_id, prev)),
                                     );
                                 }
+                                if let Some(dir) = state_dir.as_deref() {
+                                    clear_recovery_record(dir);
+                                }
                             }
-                            Some(_) => {}
+                            Some(_) => {
+                                if let Some(dir) = state_dir.as_deref() {
+                                    clear_recovery_record(dir);
+                                }
+                            }
                             None => {
                                 return (
                                     "（警告：无法确认是否已恢复原系统默认麦克风，将在下次操作时重试）",
@@ -677,6 +762,7 @@ mod native {
                 raw_ring_ptr,
                 mic_id,
                 previous_input,
+                state_dir,
                 gain_db,
                 post_switch_delay_ms,
             })
@@ -688,8 +774,9 @@ mod native {
             vendor: u16,
             product: u16,
             switch_default_input: bool,
+            state_dir: Option<PathBuf>,
         ) -> Result<Self, (String, Option<(AudioDeviceID, AudioDeviceID)>)> {
-            let Some((mic_id, _uid, _name)) = find_usb_audio_mic_for_vid_pid(vendor, product) else {
+            let Some((mic_id, mic_uid, _name)) = find_usb_audio_mic_for_vid_pid(vendor, product) else {
                 return Err((
                     format!(
                         "未找到遥控器（{vendor:04X}:{product:04X}）对应的 USB 麦克风，请确认接收器已插稳。"
@@ -702,10 +789,24 @@ mod native {
             if switch_default_input {
                 if let Some(prev) = get_default_input() {
                     if prev != mic_id {
+                        if let (Some(dir), Some(orig_uid)) =
+                            (state_dir.as_deref(), device_uid(prev))
+                        {
+                            persist_recovery_record(
+                                dir,
+                                &MacAudioRecovery {
+                                    switched_to_uid: mic_uid,
+                                    original_uid: orig_uid,
+                                },
+                            );
+                        }
                         if set_default_input(mic_id) {
                             previous_input = Some(prev);
                             post_switch_delay_ms = MAC_POST_SWITCH_TRIGGER_DELAY_MS;
                         } else {
+                            if let Some(dir) = state_dir.as_deref() {
+                                clear_recovery_record(dir);
+                            }
                             return Err((
                                 "无法临时切换系统默认输入到遥控器的 USB 麦克风，请在系统「声音 → 输入」中检查。".into(),
                                 None,
@@ -722,6 +823,7 @@ mod native {
                 raw_ring_ptr: ptr::null(),
                 mic_id,
                 previous_input,
+                state_dir,
                 gain_db: 0.0,
                 post_switch_delay_ms,
             })
@@ -776,6 +878,9 @@ mod native {
                     Some(cur) if cur == self.mic_id => {
                         if set_default_input(prev) {
                             self.previous_input = None;
+                            if let Some(dir) = self.state_dir.as_deref() {
+                                clear_recovery_record(dir);
+                            }
                         } else {
                             return Err(
                                 "录制结束后未能自动还原系统默认麦克风，请在系统「声音 → 输入」中手动切回原麦克风。"
@@ -786,6 +891,9 @@ mod native {
                     Some(_) => {
                         // User manually switched default microphone during recording; respect their choice.
                         self.previous_input = None;
+                        if let Some(dir) = self.state_dir.as_deref() {
+                            clear_recovery_record(dir);
+                        }
                     }
                     None => {
                         return Err(
@@ -838,6 +946,7 @@ pub struct MacAudioBridge {
     pending_restore: Mutex<Option<(u32, u32)>>,
     #[cfg(not(target_os = "macos"))]
     active: Mutex<bool>,
+    state_dir: Mutex<Option<PathBuf>>,
 }
 
 impl Default for MacAudioBridge {
@@ -855,7 +964,20 @@ impl MacAudioBridge {
             pending_restore: Mutex::new(None),
             #[cfg(not(target_os = "macos"))]
             active: Mutex::new(false),
+            state_dir: Mutex::new(None),
         }
+    }
+
+    pub fn set_state_dir(&self, dir: &Path) {
+        if let Ok(mut guard) = self.state_dir.lock() {
+            *guard = Some(dir.to_path_buf());
+        }
+        #[cfg(target_os = "macos")]
+        native::recover_default_input_from_disk(dir);
+    }
+
+    fn current_state_dir(&self) -> Option<PathBuf> {
+        self.state_dir.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn is_virtual_mic_ready(&self) -> bool {
@@ -920,13 +1042,17 @@ impl MacAudioBridge {
                     }
                 }
             }
+            let state_dir = self.current_state_dir();
             if let Some((mic_id, orig_prev)) = *pending {
                 if native::restore_pending_default_input(mic_id, orig_prev).is_ok() {
                     *pending = None;
+                    if let Some(dir) = state_dir.as_deref() {
+                        clear_recovery_record(dir);
+                    }
                 }
             }
             let effective_switch = switch_default_input && pending.is_none();
-            match native::LiveStream::start_usb_mic(vendor, product, effective_switch) {
+            match native::LiveStream::start_usb_mic(vendor, product, effective_switch, state_dir) {
                 Ok(stream) => {
                     *guard = Some(stream);
                     Ok(())
@@ -968,15 +1094,19 @@ impl MacAudioBridge {
                     }
                 }
             }
+            let state_dir = self.current_state_dir();
             if let Some((mic_id, orig_prev)) = *pending {
                 if native::restore_pending_default_input(mic_id, orig_prev).is_ok() {
                     *pending = None;
+                    if let Some(dir) = state_dir.as_deref() {
+                        clear_recovery_record(dir);
+                    }
                 }
             }
             // If an earlier session's original user microphone is still un-restored, do NOT
             // capture the virtual mic as the new "previous_input" — keep `pending` intact!
             let effective_switch = switch_default_input && pending.is_none();
-            match native::LiveStream::start(gain_db, effective_switch, output_device) {
+            match native::LiveStream::start(gain_db, effective_switch, output_device, state_dir) {
                 Ok(stream) => {
                     *guard = Some(stream);
                     Ok(())
@@ -1057,9 +1187,15 @@ impl MacAudioBridge {
                     first_err = Some(err);
                 }
             }
+            let state_dir = self.current_state_dir();
             if let Some((mic_id, orig_prev)) = *pending {
                 match native::restore_pending_default_input(mic_id, orig_prev) {
-                    Ok(()) => *pending = None,
+                    Ok(()) => {
+                        *pending = None;
+                        if let Some(dir) = state_dir.as_deref() {
+                            clear_recovery_record(dir);
+                        }
+                    }
                     Err(err) => {
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -1088,7 +1224,10 @@ impl Drop for MacAudioBridge {
 
 #[cfg(test)]
 mod usb_mic_tests {
-    use super::model_uid_matches_vid_pid;
+    use super::{
+        MacAudioRecovery, clear_recovery_record, load_recovery_record, model_uid_matches_vid_pid,
+        persist_recovery_record,
+    };
 
     #[test]
     fn coreaudio_model_uid_matches_usb_vid_pid_case_insensitively() {
@@ -1097,5 +1236,22 @@ mod usb_mic_tests {
         assert!(!model_uid_matches_vid_pid("DJI MIC MINI:2CA3:4011", 0x1915, 0x1025));
         assert!(!model_uid_matches_vid_pid("RemoteHubAudioDevice_ModelUID", 0x1915, 0x1025));
         assert!(!model_uid_matches_vid_pid("Mic Device:0000:0000", 0, 0));
+    }
+
+    #[test]
+    fn audio_recovery_record_persists_loads_and_clears() {
+        let dir = std::env::temp_dir().join(format!("rh-mac-audio-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(load_recovery_record(&dir), None);
+        let rec = MacAudioRecovery {
+            switched_to_uid: "RemoteHubAudioDevice_UID".into(),
+            original_uid: "BuiltInMicrophoneDevice".into(),
+        };
+        persist_recovery_record(&dir, &rec);
+        assert_eq!(load_recovery_record(&dir), Some(rec));
+        clear_recovery_record(&dir);
+        assert_eq!(load_recovery_record(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

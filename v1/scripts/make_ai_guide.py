@@ -20,7 +20,7 @@ ASSETS = [
     ("macOS（Apple 芯片 M1–M4）", "Mac (Apple Silicon)", "macos-arm64-Setup.pkg"),
     ("macOS（Intel）", "Mac (Intel)", "macos-x64-Setup.pkg"),
     ("Windows 10 / 11（64 位）", "Windows 10 / 11 (64-bit)", "win-x64-Setup.exe"),
-    ("Android 8.0+（64 位）", "Android 8.0+ (ARM64)", "android-arm64.apk"),
+    ("Android 7.0+（32/64 位通用）", "Android 7.0+ (32/64-bit Universal)", "android-arm64.apk"),
 ]
 
 
@@ -58,9 +58,9 @@ def guide(ver: str, date: str, zh: bool) -> str:
 |---|---|---|
 {rows}
 
-- macOS 需要 12 或更新；不确定芯片时看「苹果菜单 → 关于本机」。Mac 包为项目自签名，被拦时到「系统设置 → 隐私与安全性」点「仍要打开」。
+- macOS 需要 12 或更新；不确定芯片时看「苹果菜单 → 关于本机」。Mac 安装包（v1.1.4 起）已使用 Apple Developer ID 正式签名并通过 Apple 官方公证，下载后可直接双击安装；若从 1.1.3 或更早自签版首次覆盖升级，请按启动弹窗点「已勾选仍未生效？」重新授权一次「辅助功能」和「输入监控」（以后升级权限永久保留）。
 - Windows 包未签名，SmartScreen 提示时点「更多信息 → 仍要运行」。
-- Android 安装后按 App 内「权限与保活」开启无障碍服务。
+- Android（7.0+，单包兼容 32/64 位手机、平板与安卓电视）安装后按 App 内「权限与保活」开启无障碍服务。
 - 安装包是否完整：对照同一发布页的 `SHA256SUMS.txt`。
 
 ## 安装、接入与排障（完整正文）
@@ -87,9 +87,9 @@ def guide(ver: str, date: str, zh: bool) -> str:
 |---|---|---|
 {rows}
 
-- macOS 12+ required. Packages are self-signed: if blocked, use **System Settings → Privacy & Security → Open Anyway**.
+- macOS 12+ required. From v1.1.4 onward, macOS installers are signed with an Apple Developer ID certificate and officially Apple-notarized — double-click directly to install (upgraders from v1.1.3 or earlier re-grant Accessibility & Input Monitoring once via the startup prompt; future upgrades preserve permissions automatically).
 - Windows installers are unsigned: on SmartScreen click **More info → Run anyway**.
-- Android: enable the Accessibility Service from the in-app Permission Center.
+- Android 7.0+ (universal 32/64-bit APK for phones, tablets, and Android TVs): enable the Accessibility Service from the in-app Permission Center.
 - Verify downloads against `SHA256SUMS.txt` on the same release page.
 
 ## Setup, Pairing & Troubleshooting (full guide)

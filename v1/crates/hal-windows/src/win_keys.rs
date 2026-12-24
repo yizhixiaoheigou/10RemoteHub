@@ -202,21 +202,12 @@ mod native {
         }
     }
 
-    pub fn send_keys(keys: &[String], down: bool) -> Result<(), String> {
-        let touches_alt = keys.iter().any(|k| matches!(k.as_str(), "alt" | "ralt"));
-        if let Some(res) = crate::winuhid::try_send_keys(keys, down) {
-            if res.is_ok() {
-                if touches_alt {
-                    ALT_HELD.store(down, Ordering::SeqCst);
-                    if down {
-                        if let Ok(mut guard) = LAST_ALT_DOWN.lock() {
-                            *guard = Some(Instant::now());
-                        }
-                    }
-                }
-                return Ok(());
-            }
-        }
+    /// Audit P2-11: remember which keys were pressed via WinUHid so key-up uses the same channel
+    /// that originally pressed the key (preventing stuck keys if WinUHid reconnects or drops mid-hold).
+    static WINUHID_HELD_KEYS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+    fn send_inputs_keys(keys: &[String], down: bool) -> Result<(), String> {
         let mut batch = Vec::with_capacity(keys.len());
         let mut tracked: Vec<((u16, bool), bool)> = Vec::with_capacity(keys.len());
         let ordered: Vec<&String> = if down {
@@ -235,6 +226,56 @@ mod native {
                 best_effort_release_keys(&to_release);
             }
             return Err(msg);
+        }
+        Ok(())
+    }
+
+    pub fn send_keys(keys: &[String], down: bool) -> Result<(), String> {
+        let touches_alt = keys.iter().any(|k| matches!(k.as_str(), "alt" | "ralt"));
+        if down {
+            if let Some(res) = crate::winuhid::try_send_keys(keys, true) {
+                if res.is_ok() {
+                    if let Ok(mut held) = WINUHID_HELD_KEYS.lock() {
+                        for k in keys {
+                            held.insert(k.to_ascii_lowercase());
+                        }
+                    }
+                    if touches_alt {
+                        ALT_HELD.store(true, Ordering::SeqCst);
+                        if let Ok(mut guard) = LAST_ALT_DOWN.lock() {
+                            *guard = Some(Instant::now());
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            send_inputs_keys(keys, true)?;
+        } else {
+            let (uhid_keys, sendinput_keys): (Vec<String>, Vec<String>) = {
+                let mut held = WINUHID_HELD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut u = Vec::new();
+                let mut s = Vec::new();
+                for k in keys {
+                    if held.remove(&k.to_ascii_lowercase()) {
+                        u.push(k.clone());
+                    } else {
+                        s.push(k.clone());
+                    }
+                }
+                (u, s)
+            };
+            let mut fallback_release = sendinput_keys;
+            if !uhid_keys.is_empty() {
+                let uhid_ok = crate::winuhid::try_send_keys(&uhid_keys, false)
+                    .is_some_and(|r| r.is_ok());
+                if !uhid_ok {
+                    // WinUHid disconnected mid-hold; release via SendInput as best-effort fallback.
+                    fallback_release.extend(uhid_keys);
+                }
+            }
+            if !fallback_release.is_empty() {
+                send_inputs_keys(&fallback_release, false)?;
+            }
         }
         if touches_alt {
             ALT_HELD.store(down, Ordering::SeqCst);

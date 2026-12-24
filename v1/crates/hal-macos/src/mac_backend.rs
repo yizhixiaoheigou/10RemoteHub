@@ -178,6 +178,10 @@ impl MacPlatformBackend {
         Self { skip_hid_suppression: true, ..Self::new() }
     }
 
+    pub fn set_state_dir(&self, dir: &Path) {
+        self.audio.set_state_dir(dir);
+    }
+
     fn launch_agent_path() -> Option<PathBuf> {
         std::env::var_os("HOME").map(|h| {
             PathBuf::from(h)

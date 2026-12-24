@@ -27,6 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_CLIENTS: usize = 4;
 /// 握手前并发线程上限（含正在握手与已连接），防止局域网未鉴权连接洪峰耗尽线程。
 pub const MAX_CONCURRENT_HANDLERS: usize = MAX_CLIENTS * 2;
+/// 单个来源 IP 允许同时持有的未鉴权/握手中连接上限（Audit P1-7）。
+pub const MAX_UNAUTHED_PER_IP: usize = 2;
+const PRE_AUTH_MAX_WS_BYTES: usize = 64 * 1024;
 /// 输入工作线程有界队列上限，避免平台慢调用时无限积压内存。
 pub const WORKER_QUEUE_CAPACITY: usize = 512;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -158,6 +161,7 @@ struct Shared {
     /// 每次踢掉所有连接（停服务、换配对码、断开全部）加一；连接线程据此停止执行指令。
     kick_epoch: AtomicU64,
     active_handlers: AtomicUsize,
+    unauthed_per_ip: Mutex<HashMap<IpAddr, usize>>,
     clients: Mutex<HashMap<u64, ClientInfo>>,
     writers: Mutex<HashMap<u64, Arc<Mutex<TcpStream>>>>,
     ip_cache: Mutex<Option<(Instant, Vec<String>)>>,
@@ -422,6 +426,7 @@ impl Server {
                 next_conn_id: AtomicU64::new(1),
                 kick_epoch: AtomicU64::new(0),
                 active_handlers: AtomicUsize::new(0),
+                unauthed_per_ip: Mutex::new(HashMap::new()),
                 clients: Mutex::new(HashMap::new()),
                 writers: Mutex::new(HashMap::new()),
                 ip_cache: Mutex::new(None),
@@ -686,6 +691,38 @@ impl Drop for HandlerSlot {
     }
 }
 
+struct PreAuthSlot {
+    shared: Arc<Shared>,
+    ip: IpAddr,
+}
+
+impl PreAuthSlot {
+    fn try_acquire(shared: &Arc<Shared>, ip: IpAddr) -> Option<Self> {
+        let mut map = lock(&shared.unauthed_per_ip);
+        let entry = map.entry(ip).or_insert(0);
+        if *entry >= MAX_UNAUTHED_PER_IP {
+            return None;
+        }
+        *entry += 1;
+        Some(Self {
+            shared: Arc::clone(shared),
+            ip,
+        })
+    }
+}
+
+impl Drop for PreAuthSlot {
+    fn drop(&mut self) {
+        let mut map = lock(&self.shared.unauthed_per_ip);
+        if let Some(cnt) = map.get_mut(&self.ip) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
 fn run_accept(shared: Arc<Shared>, listener: TcpListener, worker_tx: mpsc::SyncSender<Task>) {
     while !shared.stopping.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -695,13 +732,22 @@ fn run_accept(shared: Arc<Shared>, listener: TcpListener, worker_tx: mpsc::SyncS
                     let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 };
+                let Some(pre_auth) = PreAuthSlot::try_acquire(&shared, peer.ip()) else {
+                    log::warn!(
+                        "来源 {} 未鉴权并发连接数已达上限（{}），拒绝连接",
+                        peer.ip(),
+                        MAX_UNAUTHED_PER_IP
+                    );
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                };
                 let s = Arc::clone(&shared);
                 let tx = worker_tx.clone();
                 if let Err(e) = thread::Builder::new()
                     .name(format!("squirrel-conn-{}", peer.port()))
                     .spawn(move || {
                         let _slot = slot;
-                        handle_connection(s, stream, peer, tx);
+                        handle_connection(s, stream, peer, tx, Some(pre_auth));
                     })
                 {
                     log::warn!("创建连接线程失败：{e}");
@@ -742,6 +788,7 @@ fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
     worker_tx: mpsc::SyncSender<Task>,
+    mut pre_auth: Option<PreAuthSlot>,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
@@ -784,7 +831,15 @@ fn handle_connection(
     let mut kind: Option<String> = None;
     if send(&writer, &hello).is_ok() {
         let _ = reader.set_read_timeout(Some(READ_POLL));
-        kind = connection_loop(&shared, &mut reader, &writer, peer, conn_id, &worker_tx);
+        kind = connection_loop(
+            &shared,
+            &mut reader,
+            &writer,
+            peer,
+            conn_id,
+            &worker_tx,
+            &mut pre_auth,
+        );
     }
 
     lock(&shared.clients).remove(&conn_id);
@@ -806,6 +861,7 @@ fn connection_loop(
     peer: SocketAddr,
     conn_id: u64,
     worker_tx: &mpsc::SyncSender<Task>,
+    pre_auth: &mut Option<PreAuthSlot>,
 ) -> Option<String> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut authed: Option<String> = None;
@@ -815,6 +871,7 @@ fn connection_loop(
     let mut ping_sent_at: Option<Instant> = None;
     let my_epoch = shared.kick_epoch.load(Ordering::SeqCst);
     let mut kicked_at: Option<Instant> = None;
+    let mut pre_auth_pings: u8 = 0;
 
     loop {
         // 被踢（停服务 / 换配对码 / 断开全部）后不再执行任何指令，只把手机发来的数据读空，
@@ -832,7 +889,12 @@ fn connection_loop(
             let _ = ws::send_ws_close(&mut *lock(writer));
             return None;
         }
-        let frame = match ws::read_ws_frame_with_state(reader, &mut ws_state) {
+        let read_res = if authed.is_some() {
+            ws::read_ws_frame_with_state(reader, &mut ws_state)
+        } else {
+            ws::read_ws_frame_with_limit(reader, &mut ws_state, PRE_AUTH_MAX_WS_BYTES)
+        };
+        let frame = match read_res {
             Ok(f) => {
                 last_activity = Instant::now();
                 ping_sent_at = None;
@@ -875,6 +937,12 @@ fn connection_loop(
             WsFrame::Text(t) => t,
             WsFrame::Binary(_) | WsFrame::Pong(_) => continue,
             WsFrame::Ping(p) => {
+                if authed.is_none() {
+                    if pre_auth_pings >= 3 {
+                        continue;
+                    }
+                    pre_auth_pings += 1;
+                }
                 if ws::send_ws_pong(&mut *lock(writer), &p).is_err() {
                     return authed;
                 }
@@ -944,12 +1012,19 @@ fn connection_loop(
             }
             log::info!("{kind} 已连接（{}）", peer.ip());
             authed = Some(kind.clone());
+            let _ = pre_auth.take();
             shared.emit(ServerEvent::ClientPaired { client_kind: kind });
             shared.emit(ServerEvent::StatusChanged);
             continue;
         }
 
         if mtype == msg::PING {
+            if authed.is_none() {
+                if pre_auth_pings >= 3 {
+                    continue;
+                }
+                pre_auth_pings += 1;
+            }
             let t = parsed.get("data").and_then(|d| d.get("t"));
             if send(writer, &proto::pong(t)).is_err() {
                 return authed;

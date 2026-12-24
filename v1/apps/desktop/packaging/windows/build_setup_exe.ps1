@@ -153,7 +153,7 @@ function Assert-NoDynamicVcRuntimeImports {
     Write-Host ("==> Verified static VC runtime (0 dynamic VCRUNTIME/MSVCP imports, {0} system DLL imports): {1}" -f $imports.Count, (Split-Path -Leaf $ExePath))
 }
 
-$PkgVersion = "1.1.4"
+$PkgVersion = "1.1.5"
 $VbCableUrl = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
 $VbCableExpectedSha256 = "b950e39f01af1d04ea623c8f6d8eb9b6ea5c477c637295fabf20631c85116bfb"
 
@@ -176,11 +176,11 @@ $env:CARGO_ENCODED_RUSTFLAGS = (@(
 Write-Host "==> Running workspace tests on Windows..."
 Push-Location $V1Dir
 try {
-    cargo test --workspace
+    cargo test --locked --workspace
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 
     Write-Host "==> Building release 10RemoteHubDriverService.exe and 10remotehub-cli.exe..."
-    cargo build --release -p remotehub-win-driver-service --bin 10RemoteHubDriverService -p remotehub-cli --bin 10remotehub-cli
+    cargo build --locked --release -p remotehub-win-driver-service --bin 10RemoteHubDriverService -p remotehub-cli --bin 10remotehub-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo build helper binaries failed" }
 } finally {
     Pop-Location
@@ -267,7 +267,7 @@ $OverrideJson = @{
 Write-Host "==> Building Tauri v2 NSIS Setup.exe..."
 Push-Location $DesktopDir
 try {
-    pnpm install --registry=https://registry.npmmirror.com
+    pnpm install --frozen-lockfile --registry=https://registry.npmmirror.com
     if ($LASTEXITCODE -ne 0) { throw "pnpm install failed" }
     pnpm test
     if ($LASTEXITCODE -ne 0) { throw "pnpm test failed" }

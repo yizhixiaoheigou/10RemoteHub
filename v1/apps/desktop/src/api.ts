@@ -1062,6 +1062,15 @@ export async function setOnboardingCompleted(completed: boolean): Promise<void> 
   }
 }
 
+export async function dismissMacRegrantPrompt(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await tauriInvoke<void>("dismiss_mac_regrant_prompt");
+  } catch {
+    // ignore in preview
+  }
+}
+
 export async function setUiLocale(locale: string): Promise<void> {
   if (!isTauriRuntime()) return;
   try {

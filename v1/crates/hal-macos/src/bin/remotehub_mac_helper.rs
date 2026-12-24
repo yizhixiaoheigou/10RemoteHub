@@ -346,7 +346,7 @@ mod daemon {
             };
         }
         {
-            let mut guard = last_reload.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = last_reload.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = *guard {
                 if prev.elapsed() < Duration::from_secs(5) {
                     return HelperEvent::ReloadAudioResult {
@@ -355,14 +355,19 @@ mod daemon {
                     };
                 }
             }
-            *guard = Some(Instant::now());
         }
         capture_log("reloading coreaudiod on console user request");
         match Command::new("/usr/bin/killall").arg("coreaudiod").status() {
-            Ok(st) if st.success() => HelperEvent::ReloadAudioResult {
-                ok: true,
-                detail: "已重启核心音频服务".to_string(),
-            },
+            Ok(st) if st.success() => {
+                // Audit P2-12: only start the 5 s cooldown after `killall` actually succeeded,
+                // so a failed reload does not cause immediate retries to falsely report success.
+                let mut guard = last_reload.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(Instant::now());
+                HelperEvent::ReloadAudioResult {
+                    ok: true,
+                    detail: "已重启核心音频服务".to_string(),
+                }
+            }
             Ok(st) => HelperEvent::ReloadAudioResult {
                 ok: false,
                 detail: format!("重启核心音频服务失败（退出码 {:?}）", st.code()),
@@ -410,11 +415,14 @@ mod daemon {
 
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
-        let Ok(writer_for_worker) = stream.try_clone() else {
+        // Audit P2-16: serialize all socket writes (forwarder events, Pong, ReloadAudioResult)
+        // through a single mutex so concurrent threads never interleave partial JSON lines.
+        let Ok(shared_writer) = stream.try_clone().map(|s| Arc::new(Mutex::new(s))) else {
             return;
         };
-        let Ok(mut writer_for_pong) = stream.try_clone() else {
-            return;
+        let write_json_line = |writer: &Mutex<UnixStream>, text: &str| -> bool {
+            let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+            writeln!(w, "{text}").is_ok() && w.flush().is_ok()
         };
 
         if let Some(prev) = *last_session {
@@ -451,12 +459,12 @@ mod daemon {
         let alive_bg = Arc::clone(&session_alive);
         let kr_bg = Arc::clone(&keys_ready);
         let vr_bg = Arc::clone(&voice_ready);
+        let writer_bg = Arc::clone(&shared_writer);
         let forwarder = thread::spawn(move || {
             let Some(out) = child_stdout else {
                 alive_bg.store(false, Ordering::SeqCst);
                 return;
             };
-            let mut w = writer_for_worker;
             let mut br = BufReader::new(out);
             let mut buf = String::new();
             let mut tally = ReportTally::default();
@@ -495,7 +503,11 @@ mod daemon {
                                 _ => {}
                             }
                             let line = serde_json::to_string(&ev).unwrap_or_default();
-                            if writeln!(w, "{line}").is_err() || w.flush().is_err() {
+                            let ok = {
+                                let mut w = writer_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                writeln!(w, "{line}").is_ok() && w.flush().is_ok()
+                            };
+                            if !ok {
                                 break;
                             }
                         }
@@ -538,9 +550,7 @@ mod daemon {
                         voice_ready: voice_ready.load(Ordering::Relaxed),
                     };
                     let text = serde_json::to_string(&pong).unwrap_or_default();
-                    if writeln!(writer_for_pong, "{text}").is_err()
-                        || writer_for_pong.flush().is_err()
-                    {
+                    if !write_json_line(&shared_writer, &text) {
                         break;
                     }
                 }
@@ -557,9 +567,7 @@ mod daemon {
                     last_heartbeat = Instant::now();
                     let ev = execute_reload_audio_checked(&stream, last_reload);
                     let text = serde_json::to_string(&ev).unwrap_or_default();
-                    if writeln!(writer_for_pong, "{text}").is_err()
-                        || writer_for_pong.flush().is_err()
-                    {
+                    if !write_json_line(&shared_writer, &text) {
                         break;
                     }
                 }
@@ -626,21 +634,25 @@ mod daemon {
                         handle_reload_audio(stream, &reload_lock);
                     }
                     HelperRequest::Ping => {
-                        let Ok(mut last_session) = cap_lock.try_lock() else {
-                            if let Ok(mut w) = stream.try_clone() {
-                                let _ = w.set_write_timeout(Some(Duration::from_millis(500)));
-                                let err = HelperEvent::Error {
-                                    stage: "busy".to_string(),
-                                    detail: "已有采集会话正在运行".to_string(),
-                                };
-                                let _ = writeln!(
-                                    w,
-                                    "{}",
-                                    serde_json::to_string(&err).unwrap_or_default()
-                                );
-                                let _ = w.flush();
+                        let mut last_session = match cap_lock.try_lock() {
+                            Ok(guard) => guard,
+                            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                if let Ok(mut w) = stream.try_clone() {
+                                    let _ = w.set_write_timeout(Some(Duration::from_millis(500)));
+                                    let err = HelperEvent::Error {
+                                        stage: "busy".to_string(),
+                                        detail: "已有采集会话正在运行".to_string(),
+                                    };
+                                    let _ = writeln!(
+                                        w,
+                                        "{}",
+                                        serde_json::to_string(&err).unwrap_or_default()
+                                    );
+                                    let _ = w.flush();
+                                }
+                                return;
                             }
-                            return;
                         };
                         handle_client(
                             stream,

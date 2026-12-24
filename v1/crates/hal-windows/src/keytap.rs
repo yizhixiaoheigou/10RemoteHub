@@ -49,13 +49,14 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(target_os = "windows")]
 mod service {
     use super::{EtwBinder, EtwTarget, KEYTAP_SERVICE_NAME, KeyTapState, port_file, wide};
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::winuhid::ipc_acl;
+    use std::io::{BufReader, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Diagnostics::Etw::{
         CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
@@ -441,37 +442,144 @@ mod service {
         }
     }
 
-    /// Serve one app connection at a time: read its target lines, write its remote's reports.
-    fn serve(listener: TcpListener, packets: Receiver<(u8, Vec<u8>)>, stop: Arc<AtomicBool>) {
-        let client: Arc<Mutex<Option<(TcpStream, EtwBinder)>>> = Arc::new(Mutex::new(None));
+    const MAX_KEYTAP_CLIENTS: usize = 4;
+    const KEYTAP_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+    const KEYTAP_MAX_LINE_BYTES: usize = 1024;
+
+    struct KeyTapConnSlot(Arc<AtomicUsize>);
+    impl KeyTapConnSlot {
+        fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+            let mut cur = counter.load(Ordering::Relaxed);
+            loop {
+                if cur >= MAX_KEYTAP_CLIENTS {
+                    return None;
+                }
+                match counter.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Some(Self(Arc::clone(counter))),
+                    Err(next) => cur = next,
+                }
+            }
+        }
+    }
+    impl Drop for KeyTapConnSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Serve one authenticated app connection at a time: read its target lines, write its remote's reports.
+    /// Audit P1-2 + P2-9: requires per-launch random `AUTH <token>` before accepting targets or
+    /// claiming the active slot, and tags each connection with a monotonic `conn_id` so a stale
+    /// disconnecting reader thread can never wipe out a newer connection.
+    fn serve(
+        listener: TcpListener,
+        expected_token: String,
+        packets: Receiver<(u8, Vec<u8>)>,
+        stop: Arc<AtomicBool>,
+    ) {
+        let client: Arc<Mutex<Option<(u64, TcpStream, EtwBinder)>>> = Arc::new(Mutex::new(None));
         let accept_client = Arc::clone(&client);
         let accept_stop = Arc::clone(&stop);
+        let next_conn_id = Arc::new(AtomicU64::new(1));
+        let active_conns = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             for stream in listener.incoming() {
                 if accept_stop.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let Ok(reader) = stream.try_clone() else { continue };
-                diag("app connected");
-                *accept_client.lock().unwrap() = Some((stream, EtwBinder::default()));
+                let Some(slot) = KeyTapConnSlot::try_acquire(&active_conns) else {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                };
                 let read_client = Arc::clone(&accept_client);
+                let tok = expected_token.clone();
+                let conn_ids = Arc::clone(&next_conn_id);
+                let conn_stop = Arc::clone(&accept_stop);
                 thread::spawn(move || {
-                    for line in BufReader::new(reader).lines() {
-                        let Ok(line) = line else { break };
-                        let target = EtwTarget::from_line(&line);
+                    let _slot = slot;
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(KEYTAP_AUTH_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let Ok(reader_stream) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut writer = stream;
+                    let mut reader = BufReader::new(reader_stream);
+                    let auth_deadline = Instant::now() + KEYTAP_AUTH_TIMEOUT;
+                    let auth_line = match ipc_acl::read_bounded_line(
+                        &mut reader,
+                        KEYTAP_MAX_LINE_BYTES,
+                        Some(auth_deadline),
+                    ) {
+                        Ok(Some(l)) => l,
+                        _ => return,
+                    };
+                    let authed = auth_line
+                        .trim()
+                        .strip_prefix("AUTH ")
+                        .is_some_and(|t| t.trim() == tok);
+                    if !authed {
+                        let _ = writer.write_all(b"ERR unauthorized\n");
+                        let _ = writer.flush();
+                        return;
+                    }
+                    if writer.write_all(b"OK\n").is_err() || writer.flush().is_err() {
+                        return;
+                    }
+                    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(30)));
+                    let my_id = conn_ids.fetch_add(1, Ordering::SeqCst);
+                    diag("app connected");
+                    *read_client.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((my_id, writer, EtwBinder::default()));
+
+                    while !conn_stop.load(Ordering::SeqCst) {
+                        let line = match ipc_acl::read_bounded_line(
+                            &mut reader,
+                            KEYTAP_MAX_LINE_BYTES,
+                            None,
+                        ) {
+                            Ok(None) => break,
+                            Ok(Some(l)) => l,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        };
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let target = EtwTarget::from_line(trimmed);
                         diag(&match &target {
                             Some(t) => format!("target set tx={:x}", t.tx_handle),
                             None => "target cleared".into(),
                         });
-                        if let Some((stream, binder)) = read_client.lock().unwrap().as_mut() {
+                        let mut guard = read_client.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((id, stream, binder)) = guard.as_mut() {
+                            if *id != my_id {
+                                break;
+                            }
                             for ev in binder.set_target(target) {
                                 let _ = writeln!(stream, "{}", ev.to_line());
                             }
+                        } else {
+                            break;
                         }
                     }
                     diag("app disconnected");
-                    *read_client.lock().unwrap() = None;
+                    let mut guard = read_client.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|(id, _, _)| *id == my_id) {
+                        *guard = None;
+                    }
                 });
             }
         });
@@ -479,8 +587,8 @@ mod service {
             let Ok((kind, data)) = packets.recv_timeout(Duration::from_millis(500)) else {
                 continue;
             };
-            let mut guard = client.lock().unwrap();
-            let Some((stream, binder)) = guard.as_mut() else { continue };
+            let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, stream, binder)) = guard.as_mut() else { continue };
             let was_bound = binder.is_bound();
             let events = binder.on_packet(kind, &data);
             if binder.is_bound() != was_bound {
@@ -535,15 +643,18 @@ mod service {
                 return;
             }
         };
+        let token = uuid::Uuid::new_v4().simple().to_string();
         if let Ok(addr) = listener.local_addr() {
             let path = port_file();
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+            if let Err(e) =
+                ipc_acl::write_ipc_port_file(&path, &format!("{}\n{}\n", addr.port(), token))
+            {
+                diag(&format!("port file write failed: {e}"));
+                return;
             }
-            let _ = std::fs::write(&path, addr.port().to_string());
         }
         let serve_stop = Arc::clone(&stop);
-        thread::spawn(move || serve(listener, rx, serve_stop));
+        thread::spawn(move || serve(listener, token, rx, serve_stop));
         while !stop.load(Ordering::SeqCst) {
             match start_session() {
                 Ok(session) => {
@@ -626,12 +737,27 @@ mod client {
     }
 
     fn connect(tx: &Sender<Cmd>, generation: u64) -> Option<TcpStream> {
-        let port: u16 = std::fs::read_to_string(port_file()).ok()?.trim().parse().ok()?;
-        let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).ok()?;
-        let reader = stream.try_clone().ok()?;
+        let content = std::fs::read_to_string(port_file()).ok()?;
+        let (port, token) = crate::winuhid::parse_port_file_content(&content)?;
+        let mut stream =
+            TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))
+                .ok()?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        writeln!(stream, "AUTH {token}").ok()?;
+        stream.flush().ok()?;
+        let reader_clone = stream.try_clone().ok()?;
+        let mut reader = BufReader::new(reader_clone);
+        let mut ack = String::new();
+        reader.read_line(&mut ack).ok()?;
+        if ack.trim() != "OK" {
+            return None;
+        }
+        let _ = reader.get_ref().set_read_timeout(None);
         let tx = tx.clone();
         thread::spawn(move || {
-            for line in BufReader::new(reader).lines() {
+            for line in reader.lines() {
                 let Ok(line) = line else { break };
                 if tx.send(Cmd::Line(generation, line)).is_err() {
                     return;

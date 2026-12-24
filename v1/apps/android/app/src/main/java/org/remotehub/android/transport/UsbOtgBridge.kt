@@ -13,10 +13,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.remotehub.android.core.CoreFrameOutput
 import org.remotehub.android.core.KeyEdge
 import org.remotehub.android.core.LocalMobileCoreBridge
 import org.remotehub.android.core.MobileCoreBridge
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Non-Root Android USB OTG collector using standard `UsbManager`.
@@ -32,6 +35,7 @@ class UsbOtgBridge(
     private val onKey: (KeyEdge) -> Unit,
     private val onVoiceFrame: (CoreFrameOutput) -> Unit,
     private val onHealthChanged: (keysReady: Boolean, voiceReady: Boolean) -> Unit,
+    private val onDetached: (() -> Unit)? = null,
 ) {
     companion object {
         const val VENDOR_0416 = 0x0416
@@ -47,10 +51,15 @@ class UsbOtgBridge(
             vendorId == VENDOR_0416 && (productId == PRODUCT_0602 || productId == PRODUCT_0601)
     }
 
+    private val stateLock = Any()
     private var conn: UsbDeviceConnection? = null
+    private var attachedDevice: UsbDevice? = null
     private val claimed = mutableListOf<UsbInterface>()
     private val jobs = mutableListOf<Job>()
+    private val detachedNotified = AtomicBoolean(false)
     private val fallbackCore = LocalMobileCoreBridge()
+
+    fun attachedDeviceId(): Int? = synchronized(stateLock) { attachedDevice?.deviceId }
 
     fun attach(device: UsbDevice): Boolean {
         detach()
@@ -62,7 +71,11 @@ class UsbOtgBridge(
             onHealthChanged(false, false)
             return false
         }
-        conn = connection
+        synchronized(stateLock) {
+            conn = connection
+            attachedDevice = device
+            detachedNotified.set(false)
+        }
 
         var keysReady = false
         var voiceReady = false
@@ -140,21 +153,32 @@ class UsbOtgBridge(
         return keysReady || voiceReady
     }
 
+    private fun notifyHardwareDetached() {
+        if (detachedNotified.compareAndSet(false, true)) {
+            detach()
+            onDetached?.invoke()
+        }
+    }
+
     private fun startKeyLoop(
         connection: UsbDeviceConnection,
         ifaceNum: Int,
         ep: UsbEndpoint,
         usePrimaryCore: Boolean,
     ) {
-        jobs += scope.launch(Dispatchers.IO) {
+        val job = scope.launch(Dispatchers.IO) {
             // CRITICAL: Use exact endpoint wMaxPacketSize (e.g. 8 bytes for boot keyboard)!
             // Requesting 64 bytes on an 8-byte interrupt IN endpoint causes Qualcomm xHCI to wait
             // for 8 full packets until timeout and drop EVERY 8-byte arrow/keyboard report!
             val packetSize = ep.maxPacketSize.coerceIn(1, 64)
             val buf = ByteArray(packetSize)
+            var fastErrors = 0
             while (isActive) {
+                val started = System.currentTimeMillis()
                 val n = connection.bulkTransfer(ep, buf, packetSize, 200)
+                val elapsed = System.currentTimeMillis() - started
                 if (n > 0) {
+                    fastErrors = 0
                     val report = buf.copyOf(n)
                     val primaryEdges = if (usePrimaryCore) {
                         runCatching { core.feedUsbKeyReport(ifaceNum, report) }.getOrDefault(emptyList())
@@ -168,9 +192,22 @@ class UsbOtgBridge(
                         Log.d("10RemoteHub", "usb key intf=$ifaceNum len=$n edges=$edges")
                         edges.forEach(onKey)
                     }
+                } else if (n < 0 && elapsed < 15L) {
+                    // Audit P1-8: immediate negative bulkTransfer means the USB device was unplugged
+                    // or endpoint broke — back off instead of hot-spinning, and detach after 10 failures.
+                    fastErrors += 1
+                    if (fastErrors >= 10) {
+                        Log.w("10RemoteHub", "usb key loop detached after $fastErrors fast errors on intf=$ifaceNum")
+                        notifyHardwareDetached()
+                        break
+                    }
+                    delay(25)
+                } else {
+                    fastErrors = 0
                 }
             }
         }
+        synchronized(stateLock) { jobs += job }
     }
 
     private fun startVoiceLoop(
@@ -178,14 +215,27 @@ class UsbOtgBridge(
         inEp: UsbEndpoint,
         outEp: UsbEndpoint,
     ) {
-        jobs += scope.launch(Dispatchers.IO) {
+        val job = scope.launch(Dispatchers.IO) {
             val buf = ByteArray(64)
+            var fastErrors = 0
             while (isActive) {
                 val now = System.currentTimeMillis()
                 val n = connection.bulkTransfer(inEp, buf, buf.size, 50)
+                val elapsed = System.currentTimeMillis() - now
                 val out = if (n > 0) {
+                    fastErrors = 0
                     core.feedUsb0416Voice(buf.copyOf(n), now)
                 } else {
+                    if (n < 0 && elapsed < 10L) {
+                        fastErrors += 1
+                        if (fastErrors >= 12) {
+                            Log.w("10RemoteHub", "usb voice loop detached after $fastErrors fast errors")
+                            notifyHardwareDetached()
+                            break
+                        }
+                    } else {
+                        fastErrors = 0
+                    }
                     core.tickUsb0416(now)
                 }
                 for (cmd in out.outboundCommands) {
@@ -194,21 +244,42 @@ class UsbOtgBridge(
                 if (out.voiceEdge != null || out.pcm16k.isNotEmpty() || out.warnings.isNotEmpty()) {
                     onVoiceFrame(out)
                 }
-                if (n <= 0) delay(10)
+                if (n <= 0) delay(if (fastErrors > 0) 25 else 10)
             }
         }
+        synchronized(stateLock) { jobs += job }
     }
 
     fun detach() {
-        jobs.forEach { it.cancel() }
-        jobs.clear()
-        val c = conn
-        if (c != null) {
-            claimed.forEach { runCatching { c.releaseInterface(it) } }
-            runCatching { c.close() }
+        val jobsToCancel: List<Job>
+        val intfsToRelease: List<UsbInterface>
+        val connToClose: UsbDeviceConnection?
+        synchronized(stateLock) {
+            jobsToCancel = jobs.toList()
+            jobs.clear()
+            intfsToRelease = claimed.toList()
+            claimed.clear()
+            connToClose = conn
+            conn = null
+            attachedDevice = null
         }
-        claimed.clear()
-        conn = null
+        jobsToCancel.forEach { it.cancel() }
+        // Audit P1-8: wait for active bulkTransfer reader jobs to exit before releasing interfaces
+        // and closing the UsbDeviceConnection, off the caller thread so UI never stalls.
+        if (connToClose != null) {
+            Thread({
+                runBlocking {
+                    withTimeoutOrNull(450L) {
+                        jobsToCancel.forEach { runCatching { it.join() } }
+                    }
+                }
+                intfsToRelease.forEach { runCatching { connToClose.releaseInterface(it) } }
+                runCatching { connToClose.close() }
+            }, "10rh-usb-detach").apply {
+                isDaemon = true
+                start()
+            }
+        }
         onHealthChanged(false, false)
     }
 

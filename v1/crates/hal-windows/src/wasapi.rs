@@ -484,7 +484,9 @@ mod native {
     }
 
     /// Mute other programs' active, audible sessions on the output; returns the newly held ones.
-    fn hold_others(endpoint_id: &str, held: &[String]) -> Vec<String> {
+    /// Audit P2-12: persists each session id to `store` BEFORE muting it so a crash mid-mute still
+    /// leaves an unmute record on disk.
+    fn hold_others(endpoint_id: &str, held: &[String], store: &StateStore) -> Vec<String> {
         let own = std::process::id();
         let mut newly = Vec::new();
         for s in sessions_on(endpoint_id) {
@@ -497,8 +499,16 @@ mod native {
                 if s.volume.GetMute().map_or(true, |m| m.as_bool()) {
                     continue;
                 }
+                let entry = (endpoint_id.to_string(), s.id.clone());
+                store.update(|st| {
+                    if !st.muted_sessions.contains(&entry) {
+                        st.muted_sessions.push(entry.clone());
+                    }
+                });
                 if s.volume.SetMute(true, std::ptr::null()).is_ok() {
                     newly.push(s.id);
+                } else {
+                    store.update(|st| st.muted_sessions.retain(|e| e != &entry));
                 }
             }
         }
@@ -577,16 +587,8 @@ mod native {
             if let Some(g) = guard.as_ref().filter(|g| g.hold_others) {
                 if Instant::now() >= next_hold {
                     next_hold = Instant::now() + Duration::from_millis(50);
-                    let newly = hold_others(render_id, &held);
+                    let newly = hold_others(render_id, &held, &g.store);
                     if !newly.is_empty() {
-                        g.store.update(|s| {
-                            for id in &newly {
-                                let entry = (render_id.to_string(), id.clone());
-                                if !s.muted_sessions.contains(&entry) {
-                                    s.muted_sessions.push(entry);
-                                }
-                            }
-                        });
                         let mut report = shared.report.lock().unwrap();
                         for id in &newly {
                             let exe = exe_of_session_id(id);

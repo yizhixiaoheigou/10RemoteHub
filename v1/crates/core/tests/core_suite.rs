@@ -2904,3 +2904,105 @@ fn usb_0416_0602_reports_the_receiver_voice_key() {
     assert_eq!(s0601.feed_report(&press, 1000).receiver_voice_key, None);
     assert_eq!(s0601.feed_report(&release, 1200).receiver_voice_key, None);
 }
+
+#[test]
+fn updater_binds_manifest_version_to_asset_filename_and_import_strips_update_feed_url() {
+    use remotehub_core::model::{RemoteBackupBundle, parse_import_json};
+    use remotehub_core::updater::parse_release_manifest;
+
+    // 1. Format 1 (`latest.json`): mismatched asset filename version must be rejected (Audit P1-6).
+    let forged_latest = r#"{
+        "version": "1.2.0",
+        "platforms": {
+            "macos-arm64": {
+                "url": "https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.0.0/10RemoteHub-1.0.0-macos-arm64-Setup.pkg",
+                "name": "10RemoteHub-1.0.0-macos-arm64-Setup.pkg",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+        }
+    }"#;
+    assert!(
+        parse_release_manifest(forged_latest, "macos-arm64", false).is_err(),
+        "latest.json with downgraded asset filename must be rejected"
+    );
+
+    let valid_latest = r#"{
+        "version": "1.2.0",
+        "platforms": {
+            "macos-arm64": {
+                "url": "https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.2.0/10RemoteHub-1.2.0-macos-arm64-Setup.pkg",
+                "name": "10RemoteHub-1.2.0-macos-arm64-Setup.pkg",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+        }
+    }"#;
+    let parsed = parse_release_manifest(valid_latest, "macos-arm64", false).expect("matching latest.json");
+    assert_eq!(parsed.version, "1.2.0");
+
+    // 2. Format 2 (GitHub Releases JSON): mismatched asset filename version must also be rejected.
+    let forged_gh = r#"{
+        "tag_name": "v1.2.0",
+        "html_url": "https://github.com/yizhixiaoheigou/10RemoteHub/releases/tag/v1.2.0",
+        "assets": [
+            {
+                "name": "10RemoteHub-1.0.0-macos-arm64-Setup.pkg",
+                "browser_download_url": "https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.0.0/10RemoteHub-1.0.0-macos-arm64-Setup.pkg",
+                "size": 1234
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.0.0/SHA256SUMS.txt",
+                "size": 128
+            }
+        ]
+    }"#;
+    assert!(
+        parse_release_manifest(forged_gh, "macos-arm64", false).is_err(),
+        "GitHub release with mismatched asset version must be rejected"
+    );
+
+    // 3. Importing a backup must NEVER inject or overwrite `update_feed_url` (Audit P1-6).
+    let mut existing = RemoteLibrary::default();
+    existing.settings.insert(
+        "update_feed_url".into(),
+        serde_json::Value::String("https://official.example/latest.json".into()),
+    );
+    let mut injected_settings = serde_json::Map::new();
+    injected_settings.insert(
+        "update_feed_url".into(),
+        serde_json::Value::String("http://127.0.0.1:9999/evil.json".into()),
+    );
+    injected_settings.insert("ui_locale".into(), serde_json::Value::String("en".into()));
+    let bundle = RemoteBackupBundle {
+        format: "10remotehub.backup.v1".into(),
+        schema_version: 2,
+        app_version: "1.1.4".into(),
+        exported_at: 1,
+        scope: "library".into(),
+        active: existing.active.clone(),
+        remotes: existing.remotes.clone(),
+        settings: Some(injected_settings),
+        chat_focus: None,
+    };
+    let raw = serde_json::to_string(&bundle).unwrap();
+    let payload = parse_import_json(&raw, Some("darwin")).unwrap();
+    existing.apply_imported_payload(payload, true).unwrap();
+    assert_eq!(
+        existing.settings.get("update_feed_url").and_then(|v| v.as_str()),
+        Some("https://official.example/latest.json"),
+        "replace-mode backup import must preserve local update_feed_url and ignore imported one"
+    );
+    assert_eq!(
+        existing.settings.get("ui_locale").and_then(|v| v.as_str()),
+        Some("en"),
+        "benign settings still import normally"
+    );
+
+    let mut clean = RemoteLibrary::default();
+    let payload2 = parse_import_json(&raw, Some("darwin")).unwrap();
+    clean.apply_imported_payload(payload2, false).unwrap();
+    assert!(
+        !clean.settings.contains_key("update_feed_url"),
+        "merge-mode backup import must not inject update_feed_url"
+    );
+}

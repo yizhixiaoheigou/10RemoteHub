@@ -361,6 +361,189 @@ fn is_hidden_helper_window_class(class: &str) -> bool {
     low.contains("tooltip") || low.contains("messagewindow") || low.contains("msctfime")
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AttachOutcome {
+    #[default]
+    None,
+    SkippedMod,
+    Ok,
+    Fail,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl AttachOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SkippedMod => "skipped_mod",
+            Self::Ok => "ok",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivateMethod {
+    Direct,
+    Attach,
+    SwitchToWindow,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ActivateMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Attach => "attach",
+            Self::SwitchToWindow => "switch_to_window",
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActivateTrace {
+    ok: bool,
+    method: Option<ActivateMethod>,
+    mods: u8,
+    attach_fg: AttachOutcome,
+    attach_fg_err: u32,
+    attach_tgt: AttachOutcome,
+    attach_tgt_err: u32,
+    polls: u8,
+}
+
+#[cfg(any(target_os = "windows", test))]
+trait WindowActivatorOps {
+    fn set_foreground(&mut self) -> bool;
+    fn is_target_foreground(&mut self) -> bool;
+    fn ensure_message_queue(&mut self);
+    fn held_modifier_mask(&mut self) -> u8;
+    fn attach_and_activate(&mut self) -> (AttachOutcome, u32, AttachOutcome, u32);
+    fn switch_to_window(&mut self);
+    fn sleep_poll(&mut self);
+}
+
+/// Layered Windows foreground activation (Issue #40):
+/// 1. Plain `SetForegroundWindow` (verified against `GetForegroundWindow`, never blindly trusting a
+///    taskbar-flash return).
+/// 2. Ensure the background worker thread owns a Win32 message queue (`PeekMessageW`), then
+///    briefly attach to both the foreground and target threads unless a modifier (e.g. a held voice
+///    trigger) is down.
+/// 3. Fall back to `SwitchToThisWindow(hwnd, TRUE)` — safe while modifiers are held and resilient
+///    when `AttachThreadInput` fails on elevated/multi-process foreground apps — polling up to
+///    ~300 ms (early-exiting as soon as foreground matches) for async Chromium/Electron/tray apps.
+#[cfg(any(target_os = "windows", test))]
+fn run_activate_sequence(ops: &mut impl WindowActivatorOps) -> ActivateTrace {
+    let mut trace = ActivateTrace {
+        ok: false,
+        method: None,
+        mods: 0,
+        attach_fg: AttachOutcome::None,
+        attach_fg_err: 0,
+        attach_tgt: AttachOutcome::None,
+        attach_tgt_err: 0,
+        polls: 0,
+    };
+
+    let direct_ret = ops.set_foreground();
+    if ops.is_target_foreground() {
+        trace.ok = true;
+        trace.method = Some(ActivateMethod::Direct);
+        return trace;
+    }
+    if direct_ret {
+        ops.sleep_poll();
+        trace.polls += 1;
+        if ops.is_target_foreground() {
+            trace.ok = true;
+            trace.method = Some(ActivateMethod::Direct);
+            return trace;
+        }
+    }
+
+    ops.ensure_message_queue();
+    let mods = ops.held_modifier_mask();
+    trace.mods = mods;
+
+    if mods == 0 {
+        let (fg_res, fg_err, tgt_res, tgt_err) = ops.attach_and_activate();
+        trace.attach_fg = fg_res;
+        trace.attach_fg_err = fg_err;
+        trace.attach_tgt = tgt_res;
+        trace.attach_tgt_err = tgt_err;
+        if ops.is_target_foreground() {
+            trace.ok = true;
+            trace.method = Some(ActivateMethod::Attach);
+            return trace;
+        }
+    } else {
+        trace.attach_fg = AttachOutcome::SkippedMod;
+        trace.attach_tgt = AttachOutcome::SkippedMod;
+    }
+
+    ops.switch_to_window();
+    if ops.is_target_foreground() {
+        trace.ok = true;
+        trace.method = Some(ActivateMethod::SwitchToWindow);
+        return trace;
+    }
+    // Audit P2-1: allow up to ~300 ms (30 x 10 ms) for async SWP_ASYNCWINDOWPOS / tray restore
+    // / Electron multi-process activation, returning immediately on the first match.
+    for _ in 0..30 {
+        ops.sleep_poll();
+        trace.polls += 1;
+        if ops.is_target_foreground() {
+            trace.ok = true;
+            trace.method = Some(ActivateMethod::SwitchToWindow);
+            return trace;
+        }
+    }
+    trace
+}
+
+/// Strictly redacted diagnostic line for `logs/window-toggle.log` (zero app names, paths, or titles).
+#[cfg(any(target_os = "windows", test))]
+fn format_toggle_activate_log(
+    trace: &ActivateTrace,
+    from_tray: bool,
+    was_iconic: bool,
+    restored_ms: u32,
+    windows: usize,
+) -> String {
+    if trace.ok {
+        let method = trace.method.map(ActivateMethod::as_str).unwrap_or("unknown");
+        format!(
+            "toggle_app action=activate ok=true method={method} from_tray={from_tray} was_iconic={was_iconic} restored_ms={restored_ms} mods=0x{:02X} attach_fg={} attach_fg_err={} attach_tgt={} attach_tgt_err={} polls={} windows={windows}",
+            trace.mods,
+            trace.attach_fg.as_str(),
+            trace.attach_fg_err,
+            trace.attach_tgt.as_str(),
+            trace.attach_tgt_err,
+            trace.polls,
+        )
+    } else {
+        let reason = if trace.mods != 0 {
+            "modifier_held"
+        } else if trace.attach_fg == AttachOutcome::Fail {
+            "attach_failed"
+        } else {
+            "still_background"
+        };
+        format!(
+            "toggle_app action=activate ok=false reason={reason} from_tray={from_tray} was_iconic={was_iconic} restored_ms={restored_ms} mods=0x{:02X} attach_fg={} attach_fg_err={} attach_tgt={} attach_tgt_err={} polls={} windows={windows}",
+            trace.mods,
+            trace.attach_fg.as_str(),
+            trace.attach_fg_err,
+            trace.attach_tgt.as_str(),
+            trace.attach_tgt_err,
+            trace.polls,
+        )
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod native {
     use super::*;
@@ -407,10 +590,12 @@ mod native {
     use windows_sys::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
-        GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_HIDE, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+        EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
+        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+        GetWindowTextLengthW, GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic,
+        IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SW_HIDE, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE,
+        SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow,
         WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
@@ -806,31 +991,176 @@ mod native {
         (Vec::new(), false)
     }
 
-    /// v0.3.1 `WinWindows._activate`: a plain request first, then a short input-queue attachment
-    /// to the foreground thread (skipped while a modifier is held, which may be a voice key).
-    fn activate(hwnd: HWND) {
-        unsafe {
-            if SetForegroundWindow(hwnd) != 0 || GetForegroundWindow() == hwnd {
-                return;
+    /// Append one redacted line to `%LOCALAPPDATA%\RemoteHub\logs\window-toggle.log` (512 KiB cap).
+    fn toggle_log_line(line: &str) {
+        let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let dir = std::path::Path::new(&base).join("RemoteHub").join("logs");
+        let path = dir.join("window-toggle.log");
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 512 * 1024) {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let _ = f.write_all(format!("{ts:.3} {line}\n").as_bytes());
+        }
+    }
+
+    fn is_shell_desktop_or_taskbar(hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 {
+            return false;
+        }
+        let class = String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]);
+        is_shell_window_class(&class)
+    }
+
+    struct LiveWindowActivator<'a> {
+        hwnd: HWND,
+        from_tray: bool,
+        windows: &'a [(HWND, u32)],
+    }
+
+    impl WindowActivatorOps for LiveWindowActivator<'_> {
+        fn set_foreground(&mut self) -> bool {
+            unsafe { SetForegroundWindow(self.hwnd) != 0 }
+        }
+
+        fn is_target_foreground(&mut self) -> bool {
+            let fg = unsafe { GetForegroundWindow() };
+            if fg.is_null() || is_shell_desktop_or_taskbar(fg) {
+                return false;
             }
-            if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-                .iter()
-                .any(|&k| GetAsyncKeyState(k as i32) as u16 & 0x8000 != 0)
-            {
-                return;
+            if fg == self.hwnd {
+                return true;
             }
-            let fg = GetForegroundWindow();
-            let current = GetCurrentThreadId();
-            let thread = if fg.is_null() {
-                0
-            } else {
-                GetWindowThreadProcessId(fg, ptr::null_mut())
-            };
-            if thread == 0 || thread == current || AttachThreadInput(current, thread, 1) == 0 {
-                return;
+            // Audit P2-2: when restoring from tray, require foreground to be the target window
+            // itself or owned by it (so a sibling floating popup does not mask an un-raised main
+            // window). Also `is_shell_desktop_or_taskbar` above prevents explorer desktop/taskbar
+            // from false-matching File Explorer windows.
+            if self.from_tray {
+                return unsafe { GetAncestor(fg, GA_ROOTOWNER) } == self.hwnd;
             }
-            SetForegroundWindow(hwnd);
-            AttachThreadInput(current, thread, 0);
+            let mut fg_pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
+            fg_pid != 0 && self.windows.iter().any(|&(h, p)| h == fg || p == fg_pid)
+        }
+
+        fn ensure_message_queue(&mut self) {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+        }
+
+        fn held_modifier_mask(&mut self) -> u8 {
+            const MODS: [(u16, u8); 5] = [
+                (VK_SHIFT, 0x01),
+                (VK_CONTROL, 0x02),
+                (VK_MENU, 0x04),
+                (VK_LWIN, 0x08),
+                (VK_RWIN, 0x10),
+            ];
+            let mut mask = 0u8;
+            for (vk, bit) in MODS {
+                if (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0 {
+                    mask |= bit;
+                }
+            }
+            mask
+        }
+
+        fn attach_and_activate(&mut self) -> (AttachOutcome, u32, AttachOutcome, u32) {
+            unsafe {
+                let fg = GetForegroundWindow();
+                let current = GetCurrentThreadId();
+                let fg_thread = if fg.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(fg, ptr::null_mut())
+                };
+                let tgt_thread = GetWindowThreadProcessId(self.hwnd, ptr::null_mut());
+
+                let (attach_fg, attach_fg_err) = if fg_thread != 0 && fg_thread != current {
+                    if AttachThreadInput(current, fg_thread, 1) != 0 {
+                        (AttachOutcome::Ok, 0)
+                    } else {
+                        (AttachOutcome::Fail, GetLastError())
+                    }
+                } else {
+                    (AttachOutcome::None, 0)
+                };
+
+                let (attach_tgt, attach_tgt_err) =
+                    if tgt_thread != 0 && tgt_thread != current && tgt_thread != fg_thread {
+                        if AttachThreadInput(current, tgt_thread, 1) != 0 {
+                            (AttachOutcome::Ok, 0)
+                        } else {
+                            (AttachOutcome::Fail, GetLastError())
+                        }
+                    } else {
+                        (AttachOutcome::None, 0)
+                    };
+
+                if attach_fg == AttachOutcome::Ok
+                    || attach_tgt == AttachOutcome::Ok
+                    || fg_thread == current
+                    || tgt_thread == current
+                {
+                    // Audit P1-1: use async SetWindowPos instead of synchronous BringWindowToTop
+                    // so a hung/slow target UI thread can NEVER stall the engine mutex or input queues.
+                    SetWindowPos(
+                        self.hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+                    );
+                    SetForegroundWindow(self.hwnd);
+                }
+
+                if attach_tgt == AttachOutcome::Ok {
+                    AttachThreadInput(current, tgt_thread, 0);
+                }
+                if attach_fg == AttachOutcome::Ok {
+                    AttachThreadInput(current, fg_thread, 0);
+                }
+                (attach_fg, attach_fg_err, attach_tgt, attach_tgt_err)
+            }
+        }
+
+        fn switch_to_window(&mut self) {
+            unsafe {
+                SwitchToThisWindow(self.hwnd, 1);
+            }
+            if !self.is_target_foreground() {
+                unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+                    );
+                    SetForegroundWindow(self.hwnd);
+                }
+            }
+        }
+
+        fn sleep_poll(&mut self) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -849,12 +1179,14 @@ mod native {
             .map(find_toggle_windows)
             .unwrap_or_else(|| (Vec::new(), false));
         let Some(&(top, _)) = windows.first() else {
-            return shell_open(target);
+            let res = shell_open(target);
+            toggle_log_line(&format!("toggle_app action=launch ok={}", res.is_ok()));
+            return res;
         };
         if !from_tray {
             let fg = unsafe { GetForegroundWindow() };
             let mut fg_pid: u32 = 0;
-            if !fg.is_null() {
+            if !fg.is_null() && !is_shell_desktop_or_taskbar(fg) {
                 unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
             }
             if fg_pid != 0 && windows.iter().any(|&(_, pid)| pid == fg_pid) {
@@ -863,16 +1195,60 @@ mod native {
                         unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
                     }
                 }
+                toggle_log_line(&format!(
+                    "toggle_app action=minimize ok=true windows={}",
+                    windows.len()
+                ));
                 return Ok(());
             }
         } else {
             unsafe { ShowWindowAsync(top, SW_SHOW) };
         }
-        if unsafe { IsIconic(top) } != 0 {
+        let was_iconic = unsafe { IsIconic(top) } != 0;
+        if was_iconic {
             unsafe { ShowWindowAsync(top, SW_RESTORE) };
         }
-        activate(top);
-        Ok(())
+        let mut restored_ms = 0u32;
+        if from_tray || was_iconic {
+            while restored_ms < 80 {
+                let iconic_done = !was_iconic || unsafe { IsIconic(top) } == 0;
+                let visible_done = !from_tray || unsafe { IsWindowVisible(top) } != 0;
+                if iconic_done && visible_done {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                restored_ms += 10;
+            }
+        }
+        // Audit P1-1: never attempt AttachThreadInput / activation against a hung UI thread.
+        if unsafe { IsHungAppWindow(top) } != 0 {
+            toggle_log_line(&format!(
+                "toggle_app action=activate ok=false reason=target_hung from_tray={from_tray} was_iconic={was_iconic} restored_ms={restored_ms} windows={}",
+                windows.len()
+            ));
+            return Err(
+                "目标程序当前无响应，已跳过切窗以避免卡住遥控器；请等待该程序恢复或手动切换。"
+                    .to_string(),
+            );
+        }
+        let mut activator = LiveWindowActivator {
+            hwnd: top,
+            from_tray,
+            windows: &windows,
+        };
+        let trace = run_activate_sequence(&mut activator);
+        toggle_log_line(&format_toggle_activate_log(
+            &trace,
+            from_tray,
+            was_iconic,
+            restored_ms,
+            windows.len(),
+        ));
+        if trace.ok {
+            Ok(())
+        } else {
+            Err("未能将目标窗口切到前台（可能被系统前台保护拦截或前台为管理员窗口）；若频繁出现，可改用系统快捷键 Win + 数字 切换任务栏应用。".to_string())
+        }
     }
 
     /// 收起当前窗口 (v0.3.1 `minimize_current`): never this app's own window or the desktop.
@@ -3150,5 +3526,133 @@ mod window_op_tests {
         let deep_legacy = format!("\"{deep_exe}\"");
         assert!(deep_legacy.encode_utf16().count() <= MAX_WIN_RUN_CMD_LEN);
         assert_eq!(migrate_win_autostart_command(&deep_legacy), None);
+    }
+
+    #[test]
+    fn toggle_app_activate_sequence_verifies_foreground_and_falls_back_cleanly() {
+        #[derive(Default)]
+        struct FakeOps {
+            direct_ret: bool,
+            fg_after_direct: bool,
+            fg_after_attach: bool,
+            fg_after_switch_poll: Option<u8>,
+            mods: u8,
+            attach_outcome: (AttachOutcome, AttachOutcome),
+            is_fg: bool,
+            queue_ready: bool,
+            attach_calls: u8,
+            switch_calls: u8,
+            switch_polls: u8,
+        }
+
+        impl WindowActivatorOps for FakeOps {
+            fn set_foreground(&mut self) -> bool {
+                if self.fg_after_direct {
+                    self.is_fg = true;
+                }
+                self.direct_ret
+            }
+            fn is_target_foreground(&mut self) -> bool {
+                self.is_fg
+            }
+            fn ensure_message_queue(&mut self) {
+                self.queue_ready = true;
+            }
+            fn held_modifier_mask(&mut self) -> u8 {
+                self.mods
+            }
+            fn attach_and_activate(&mut self) -> (AttachOutcome, u32, AttachOutcome, u32) {
+                self.attach_calls += 1;
+                if self.fg_after_attach {
+                    self.is_fg = true;
+                }
+                let fg_err = if self.attach_outcome.0 == AttachOutcome::Fail { 5 } else { 0 };
+                let tgt_err = if self.attach_outcome.1 == AttachOutcome::Fail { 5 } else { 0 };
+                (self.attach_outcome.0, fg_err, self.attach_outcome.1, tgt_err)
+            }
+            fn switch_to_window(&mut self) {
+                self.switch_calls += 1;
+                if self.fg_after_switch_poll == Some(0) {
+                    self.is_fg = true;
+                }
+            }
+            fn sleep_poll(&mut self) {
+                if self.switch_calls > 0 {
+                    self.switch_polls += 1;
+                    if self.fg_after_switch_poll == Some(self.switch_polls) {
+                        self.is_fg = true;
+                    }
+                }
+            }
+        }
+
+        // 1. Direct success stops immediately without initializing queue or attaching.
+        let mut ops = FakeOps {
+            direct_ret: true,
+            fg_after_direct: true,
+            ..Default::default()
+        };
+        let t = run_activate_sequence(&mut ops);
+        assert!(t.ok && t.method == Some(ActivateMethod::Direct));
+        assert!(!ops.queue_ready && ops.attach_calls == 0 && ops.switch_calls == 0);
+
+        // 2. Direct flashes taskbar (returns true yet fg stays false) -> initializes queue, attaches, succeeds.
+        let mut ops = FakeOps {
+            direct_ret: true,
+            fg_after_direct: false,
+            fg_after_attach: true,
+            attach_outcome: (AttachOutcome::Ok, AttachOutcome::Ok),
+            ..Default::default()
+        };
+        let t = run_activate_sequence(&mut ops);
+        assert!(t.ok && t.method == Some(ActivateMethod::Attach));
+        assert!(ops.queue_ready && ops.attach_calls == 1 && ops.switch_calls == 0);
+        let line = format_toggle_activate_log(&t, false, false, 0, 2);
+        assert!(line.contains("ok=true method=attach") && line.contains("attach_fg=ok attach_fg_err=0 attach_tgt=ok attach_tgt_err=0"));
+
+        // 3. Held modifier (e.g. Right Alt during voice playout tail) skips AttachThreadInput
+        //    yet STILL succeeds via SwitchToThisWindow fallback (Issue #40)!
+        let mut ops = FakeOps {
+            mods: 0x04,
+            fg_after_switch_poll: Some(2),
+            ..Default::default()
+        };
+        let t = run_activate_sequence(&mut ops);
+        assert!(t.ok && t.method == Some(ActivateMethod::SwitchToWindow));
+        assert_eq!(ops.attach_calls, 0);
+        assert_eq!(ops.switch_calls, 1);
+        assert_eq!(t.attach_fg, AttachOutcome::SkippedMod);
+        assert_eq!(t.polls, 2);
+
+        // 4. AttachThreadInput fails (elevated/multi-process foreground) -> falls back to SwitchToThisWindow.
+        let mut ops = FakeOps {
+            attach_outcome: (AttachOutcome::Fail, AttachOutcome::Fail),
+            fg_after_switch_poll: Some(0),
+            ..Default::default()
+        };
+        let t = run_activate_sequence(&mut ops);
+        assert!(t.ok && t.method == Some(ActivateMethod::SwitchToWindow));
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.switch_calls, 1);
+
+        // 5. All 3 attempts still leave window in background -> ok=false with redacted diagnostic reason.
+        let mut ops = FakeOps {
+            attach_outcome: (AttachOutcome::Fail, AttachOutcome::None),
+            ..Default::default()
+        };
+        let t = run_activate_sequence(&mut ops);
+        assert!(!t.ok && t.method.is_none());
+        let fail_line = format_toggle_activate_log(&t, false, true, 30, 3);
+        assert!(fail_line.contains("ok=false reason=attach_failed"));
+        assert!(fail_line.contains("attach_fg_err=5"));
+        assert!(fail_line.contains("was_iconic=true restored_ms=30"));
+
+        // 6. Slow async activation settling on poll 12 (~120 ms) still succeeds without false-failing macros (Audit P2-1).
+        let mut slow = FakeOps {
+            fg_after_switch_poll: Some(12),
+            ..Default::default()
+        };
+        let t_slow = run_activate_sequence(&mut slow);
+        assert!(t_slow.ok && t_slow.method == Some(ActivateMethod::SwitchToWindow) && t_slow.polls == 12);
     }
 }

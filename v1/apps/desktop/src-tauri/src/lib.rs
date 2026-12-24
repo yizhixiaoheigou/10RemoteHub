@@ -3799,6 +3799,7 @@ async fn download_update(
     // Reset cancel flag BEFORE pre-update backup starts so clicking Cancel during backup is honored!
     state.update_cancel.store(false, Ordering::SeqCst);
 
+    let current_version = app_display_version(&app);
     let verified_release = {
         let guard = state.checked_release.lock_ok();
         let checked = guard.as_ref().ok_or_else(|| {
@@ -3811,6 +3812,13 @@ async fn download_update(
         {
             return Err("待下载版本信息与后端最近一次检查结果不一致，请重新检查更新。".to_string());
         }
+        if !remotehub_core::updater::is_newer_version(&current_version, &checked.version)
+            .unwrap_or(false)
+        {
+            return Err(
+                "目标版本不高于当前已安装版本，出于安全原因已拒绝降级下载。".to_string(),
+            );
+        }
         if !checked.signature_verified {
             return Err(
                 "该版本缺少官方发布者数字签名验证，出于安全原因已拒绝自动下载；请前往官方发布页核对后手动下载。"
@@ -3820,7 +3828,6 @@ async fn download_update(
         checked.clone()
     };
 
-    let current_version = app_display_version(&app);
     let _ = app.emit(
         "remotehub://update-progress",
         &UpdateProgressEvent {
@@ -4286,6 +4293,38 @@ fn set_onboarding_completed(
     Ok(())
 }
 
+#[tauri::command(async)]
+fn dismiss_mac_regrant_prompt(
+    app: AppHandle,
+    state: State<'_, LiveRuntime>,
+) -> Result<(), String> {
+    let mut eng = state.engine.lock_ok();
+    if eng.load_error.is_some() {
+        return Ok(());
+    }
+    let ver = app_display_version(&app);
+    let prev = eng.library.settings.insert(
+        "mac_regrant_dismissed_version".to_string(),
+        serde_json::Value::String(ver),
+    );
+    if let Err(err) = eng.save_library_guarded(state.platform.platform_name()) {
+        match prev {
+            Some(old) => {
+                eng.library
+                    .settings
+                    .insert("mac_regrant_dismissed_version".to_string(), old);
+            }
+            None => {
+                eng.library.settings.remove("mac_regrant_dismissed_version");
+            }
+        }
+        return Err(err);
+    }
+    drop(eng);
+    emit_notifications(&app, vec![UiNotification::LibraryChanged]);
+    Ok(())
+}
+
 fn start_cli_ipc(app: &AppHandle, cfg_dir: PathBuf, server: CliIpcServer) {
     let rt = app.state::<LiveRuntime>();
     let eng_ipc = Arc::clone(&rt.engine);
@@ -4512,18 +4551,25 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         linux_platform.set_state_dir(&config_dir);
         linux_platform
     };
+    #[cfg(target_os = "macos")]
+    let platform: Arc<dyn PlatformBackend> = {
+        #[cfg(feature = "mapping-e2e")]
+        let mac_platform = if _mapping_e2e {
+            Arc::new(remotehub_hal_macos::MacPlatformBackend::for_mapping_e2e())
+        } else {
+            Arc::new(remotehub_hal_macos::MacPlatformBackend::new())
+        };
+        #[cfg(not(feature = "mapping-e2e"))]
+        let mac_platform = Arc::new(remotehub_hal_macos::MacPlatformBackend::new());
+        mac_platform.set_state_dir(&config_dir);
+        mac_platform
+    };
     #[cfg(all(
         not(target_os = "windows"),
         not(target_os = "linux"),
-        not(all(feature = "mapping-e2e", target_os = "macos"))
+        not(target_os = "macos")
     ))]
     let platform = create_platform_backend();
-    #[cfg(all(feature = "mapping-e2e", target_os = "macos"))]
-    let platform: Arc<dyn PlatformBackend> = if _mapping_e2e {
-        Arc::new(remotehub_hal_macos::MacPlatformBackend::for_mapping_e2e())
-    } else {
-        create_platform_backend()
-    };
 
     let mut engine = RuntimeEngine::new(config_dir.clone(), None);
     let _ = engine.refresh_status(platform.as_ref());
@@ -4581,6 +4627,39 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
     };
 
     let mut context = tauri::generate_context!();
+    // Audit P2-9: on macOS silent autostart (`--start-hidden`), if an already-onboarded user is
+    // missing Accessibility or Input Monitoring (e.g. after switching to Developer ID signing)
+    // and has not dismissed the prompt for this version, show the main window so the re-grant
+    // dialog is visible instead of silently dropping remote input.
+    #[cfg(target_os = "macos")]
+    let start_hidden = if start_hidden && !_mapping_e2e {
+        let pkg_ver = context.package_info().version.to_string();
+        let should_show_regrant = {
+            let eng = engine.lock_ok();
+            let onboarded = eng
+                .library
+                .settings
+                .get("onboarding_completed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dismissed_this_ver = eng
+                .library
+                .settings
+                .get("mac_regrant_dismissed_version")
+                .and_then(|v| v.as_str())
+                .map(|s| s == pkg_ver)
+                .unwrap_or(false);
+            if onboarded && !dismissed_this_ver {
+                let perms = platform.permissions_status();
+                !perms.accessibility_granted || !perms.input_monitoring_granted
+            } else {
+                false
+            }
+        };
+        !should_show_regrant
+    } else {
+        start_hidden
+    };
     if !_mapping_e2e {
         for window in &mut context.config_mut().app.windows {
             if window.label == "hud" {
@@ -5288,8 +5367,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                             last_fg_poll_ms = now_ms;
                             let fg = plat_tick.foreground_app_id();
                             eng_tick
-                                .lock()
-                                .unwrap()
+                                .lock_ok()
                                 .update_foreground_app_with_platform(fg, plat_tick.as_ref());
                         }
                         let (voice_cmd, vgen, target, notes, busy, last_session, fast_tick, started_at_ms) = {
@@ -5432,6 +5510,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
             release_webview_memory,
             take_pending_navigate,
             set_onboarding_completed,
+            dismiss_mac_regrant_prompt,
             set_ui_locale,
             phone_remote_cmds::phone_remote_status,
             phone_remote_cmds::phone_remote_set_enabled,

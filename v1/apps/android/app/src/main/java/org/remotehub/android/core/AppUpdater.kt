@@ -273,6 +273,14 @@ oaJ0WKWCkq9j5P55noQ+CgVzKGWy2z/0LKj4S0+XKNdrAgMBAAE=
         }
     }
 
+    internal fun apkFilenameMatchesVersion(apkName: String, version: String): Boolean {
+        val lower = apkName.lowercase()
+        val ver = normalizeVersion(version).lowercase()
+        if (ver.isBlank()) return false
+        return lower.contains("-$ver-") || lower.contains("_${ver}_") ||
+            lower.contains("-$ver.") || lower.contains("_${ver}.")
+    }
+
     internal fun buildReleaseFromLatestEntry(
         versionRaw: String,
         releaseUrlRaw: String,
@@ -285,6 +293,9 @@ oaJ0WKWCkq9j5P55noQ+CgVzKGWy2z/0LKj4S0+XKNdrAgMBAAE=
         val version = normalizeVersion(versionRaw)
         if (!isAllowedUrl(url, allowLoopback)) error("安装包下载地址无效")
         val apkName = filenameRaw.ifBlank { url.substringAfterLast('/').substringBefore('?') }
+        if (!apkFilenameMatchesVersion(apkName, version)) {
+            error("安装包文件名（$apkName）与声明版本（$version）不匹配")
+        }
         val sha256 = sha256Raw.trim().lowercase()
         if (!Regex("^[0-9a-f]{64}$").matches(sha256)) error("更新清单缺少有效的 SHA-256 校验值")
         return ReleaseInfo(
@@ -341,6 +352,9 @@ oaJ0WKWCkq9j5P55noQ+CgVzKGWy2z/0LKj4S0+XKNdrAgMBAAE=
         }
         val bestName = selectBestApkAssetName(candidates.map { it.optString("name") }, supportedAbis)
             ?: error("这一版没有提供适配本机的 Android 安装包")
+        if (!apkFilenameMatchesVersion(bestName, version)) {
+            error("安装包文件名（$bestName）与发布标签版本（$version）不匹配")
+        }
         val selected = candidates.first { it.optString("name") == bestName }
         return ReleaseInfo(
             version = version,

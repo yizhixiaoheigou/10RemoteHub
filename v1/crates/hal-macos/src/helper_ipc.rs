@@ -209,6 +209,12 @@ pub fn helper_error_key_status(stage: &str, detail: &str) -> Option<(HealthCode,
     if stage == "warning" {
         return None;
     }
+    if stage == "busy" {
+        return Some((
+            HealthCode::DeviceBusy,
+            "后台采集组件正忙，5 秒后将自动重试。".to_string(),
+        ));
+    }
     Some(if detail.contains("NO_DEVICE") {
         (HealthCode::WaitingForDevice, "等待 USB 接收器插入。".to_string())
     } else if detail.contains("NOT_FOUND") || detail.contains("read configuration") {
@@ -359,6 +365,14 @@ impl ReceiverConnectPolicy {
     pub fn on_attempt(&mut self) {
         self.attempted = true;
         self.retry_at = None;
+    }
+
+    /// Audit P2-11: when the root helper replies `stage="busy"` (another session still owns the
+    /// capture slot), do NOT burn the single per-plug-in auto-connect attempt — schedule a 5 s
+    /// delayed retry automatically.
+    pub fn on_helper_busy(&mut self, now: std::time::Instant) {
+        self.attempted = false;
+        self.retry_at = Some(now + RECEIVER_TIMEOUT_RETRY_DELAY);
     }
 
     pub fn on_session_end(
@@ -719,6 +733,7 @@ fn run_client_loop(
         last_reported = None;
         let mut session_ready = false;
         let mut session_error: Option<String> = None;
+        let mut session_busy = false;
 
         let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -763,11 +778,11 @@ fn run_client_loop(
                 }
             }
 
-            line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => break, // Helper disconnected
                 Ok(_) => {
-                    let trimmed = line.trim();
+                    let completed = std::mem::take(&mut line);
+                    let trimmed = completed.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
@@ -858,7 +873,9 @@ fn run_client_loop(
                             on_event(SourceEvent::VoiceEnd);
                         }
                         HelperEvent::Error { stage, detail } => {
-                            if stage == "error" {
+                            if stage == "busy" {
+                                session_busy = true;
+                            } else if stage == "error" {
                                 session_error = Some(detail.clone());
                             }
                             let (diag_stage, diag_iface, parsed_errno) =
@@ -879,13 +896,22 @@ fn run_client_loop(
                                 voice: ChannelHealth::NotApplicable,
                                 exclusive_keys: false,
                             }));
+                            if session_busy {
+                                break;
+                            }
                         }
                         HelperEvent::ReloadAudioResult { .. } => {}
                     }
                 }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    if line.len() > 64 * 1024 {
+                        line.clear();
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -894,9 +920,14 @@ fn run_client_loop(
         let _ = writeln!(writer, "{bye}");
         let _ = writer.flush();
         on_event(SourceEvent::Disconnected);
-        policy.on_session_end(session_ready, session_error.as_deref(), Instant::now());
+        if session_busy {
+            policy.on_helper_busy(Instant::now());
+        } else {
+            policy.on_session_end(session_ready, session_error.as_deref(), Instant::now());
+        }
         gate.on_session_end(Instant::now());
         if session_error.is_none()
+            && !session_busy
             && !stop.load(Ordering::Relaxed)
             && !released_unwanted
             && !restart_requested
